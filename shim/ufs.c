@@ -10,10 +10,8 @@
  * Register layout and descriptor formats: JEDEC UFSHCI (JESD223).
  */
 #include <stdint.h>
-#include "console.h"
+#include "console.h"	/* pulls board.h: UFS_BASE */
 #include "ufs.h"
-
-#define UFS_BASE	0x01d84000UL	/* ufshc@1d84000, sweet live FDT */
 
 #define REG_CAP		0x00
 #define REG_VER		0x08
@@ -67,6 +65,15 @@ static uint64_t ticks(void)
 	return t;
 }
 
+/* Timer frequency differs per board (19.2 MHz sweet, 13 MHz MT6785): always
+ * ask CNTFRQ_EL0 instead of hardcoding. */
+static uint64_t cntfrq(void)
+{
+	uint64_t f;
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+	return f;
+}
+
 static void zero(void *p, unsigned n)
 {
 	volatile uint8_t *b = p;
@@ -77,6 +84,15 @@ static void zero(void *p, unsigned n)
 static uint32_t be32(const uint8_t *p)
 {
 	return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+}
+
+/* gcc inlines __builtin_strcmp; clang lowers it to a libc call we don't
+ * have (-nostdlib) — write it out. */
+static int streq(const char *a, const char *b)
+{
+	while (*a && *a == *b)
+		a++, b++;
+	return *a == *b;
 }
 
 /*
@@ -120,7 +136,7 @@ static uint32_t scsi(uint8_t lun, const uint8_t *cdb, unsigned cdb_len, void *bu
 	ufs_wr(REG_UTRLDBR, 1);
 	uint64_t start = ticks();
 	while (ufs_rd(REG_UTRLDBR) & 1) {
-		if (ticks() - start > 19200000) {	/* 1 s */
+		if (ticks() - start > cntfrq()) {	/* 1 s */
 			ufs_wr(REG_UTRLCLR, ~1u);	/* clear slot 0 (write 0 to the bit) */
 			return 1;			/* timeout */
 		}
@@ -186,8 +202,7 @@ static void list_partitions(uint32_t entry_lba, uint32_t nent)
 		if (((last - first + 1) >> 8) < 64)	/* keep the screen to the big ones */
 			continue;
 		con_hex2(name, "lba=", (uint32_t)first, "MiB=", (uint32_t)((last - first + 1) >> 8));
-		if (!__builtin_strcmp(name, "userdata") || !__builtin_strcmp(name, "cust") ||
-		    !__builtin_strcmp(name, "cache"))
+		if (streq(name, "userdata") || streq(name, "cust") || streq(name, "cache"))
 			con_str(" fs", fs_type((uint32_t)first));
 	}
 }

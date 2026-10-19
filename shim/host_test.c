@@ -24,3 +24,9 @@ int main(void)
 	fclose(f);
 	return 0;
 }
+
+/* console.c mirrors every glyph to uart; the host layout test has no serial,
+ * and there is no uart.c in this link. */
+void uart_init(void) {}
+void uart_putc(char c) { (void)c; }
+void uart_puts(const char *s) { (void)s; }

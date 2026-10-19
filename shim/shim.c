@@ -1,9 +1,12 @@
 /*
- * Milestone 2: one boot answers the questions that decide the XNU port.
+ * Boot shim diagnostics: one boot answers the questions that decide the XNU
+ * port (same ladder on both boards, constants from board.h):
  *   - CPU feature registers (16K granule, GIC sysreg interface)
- *   - PSCI/SMCCC version and which PSCI calls the Qualcomm TZ offers
- *   - SMP: PSCI CPU_ON for the 7 secondaries, each reports its MPIDR
- *   - GICv3 Group 1 IRQ from the virtual timer (INTID 19 on Qualcomm)
+ *   - PSCI/SMCCC version and which PSCI calls the firmware offers
+ *   - SMP: PSCI CPU_ON for the secondaries, each reports its MPIDR
+ *   - GICv3 Group 1 IRQ from the virtual timer (INTID 19 on Qualcomm,
+ *     27 on MTK — board header decides)
+ *   - the SWEETXNU payload in the bootloader ramdisk, if present, boots XNU
  * Any unexpected exception paints a blue panic screen.
  */
 #include <stdint.h>
@@ -11,15 +14,9 @@
 #include "mmu.h"
 #include "loader.h"
 #include "ufs.h"
+#include "fdt.h"
+#include "uart.h"
 
-#define IMEM_RESTART_REASON	0x146aa65cUL	/* qcom,msm-imem restart_reason@65c */
-#define RESTART_BOOTLOADER	0x77665500U
-#define PSHOLD			0x0c264000UL
-
-#define GICD_BASE		0x17a00000UL
-#define GICR_BASE		0x17a60000UL
-#define GICR_SIZE		0x100000UL
-#define GICR_PE_SIZE		0x20000UL
 #define GICR_TYPER		0x08
 #define GICR_WAKER		0x14
 #define GICR_SGI		0x10000
@@ -30,8 +27,6 @@
 #define GICR_ISPENDR0		(GICR_SGI + 0x200)
 #define GICR_ISACTIVER0		(GICR_SGI + 0x300)
 #define GICR_ICFGR1		(GICR_SGI + 0xc04)
-#define VTIMER_INTID		19	/* DT: <GIC_PPI 3 ...>, not the usual 27 */
-#define PTIMER_INTID		18	/* DT: <GIC_PPI 2 ...> */
 #define SGI_INTID		1
 
 #define PSCI_VERSION		0x84000000UL
@@ -106,10 +101,14 @@ static void __attribute__((noreturn)) reset(unsigned after_s)
 	con_skip();
 	con_str("RESET", after_s > 20 ? "in 40s" : "in 20s");
 	delay_ms(after_s * 1000);
+#ifdef IMEM_RESTART_REASON	/* Qualcomm: mark "bootloader" reason first */
 	wr32(IMEM_RESTART_REASON, RESTART_BOOTLOADER);
 	__asm__ volatile("dsb sy" ::: "memory");
+#endif
 	smc(PSCI_SYSTEM_RESET, 0, 0, 0);
+#ifdef PSHOLD			/* Qualcomm PSCI-less fallback */
 	wr32(PSHOLD, 0);
+#endif
 	for (;;)
 		__asm__ volatile("wfe");
 }
@@ -143,12 +142,19 @@ void exc_handler(uint64_t slot, uint64_t *regs)
 		return;
 	}
 	con_clear(BLUE);
-	switch (slot & 3) {
-	case 0: con_str("PANIC", "SYNC"); break;
-	case 1: con_str("PANIC", "IRQ"); break;
-	case 2: con_str("PANIC", "FIQ"); break;
-	default: con_str("PANIC", "SERROR"); break;
-	}
+	/* if/else rather than a switch: clang folds a switch over string
+	 * constants into a .rodata pointer table (ABS64) unless
+	 * -switch-to-lookup=false (build.sh) stops it — such a table would
+	 * hold link-time VAs in a load-anywhere image. The build's ABS64
+	 * check gates either way. */
+	if ((slot & 3) == 0)
+		con_str("PANIC", "SYNC");
+	else if ((slot & 3) == 1)
+		con_str("PANIC", "IRQ");
+	else if ((slot & 3) == 2)
+		con_str("PANIC", "FIQ");
+	else
+		con_str("PANIC", "SERROR");
 	con_hex2("SLOT", "n=", slot, "cpu=", rsr("mpidr_el1"));
 	con_str("STAGE", stage);
 	con_hex("ESR", rsr("esr_el1"));
@@ -340,7 +346,8 @@ static void test_gic(void)
 	isb();
 }
 
-/* ---- main ---- */
+/* ---- main (sweet) ---- */
+#if !defined(BOARD_ROSEMARY)
 
 static void __attribute__((unused)) psci_line(const char *label, uint64_t fn)
 {
@@ -365,9 +372,11 @@ static uint64_t ticks_mem(void)
 	return now() - t;
 }
 
-static uint32_t to_us(uint64_t ticks)
+static uint32_t __attribute__((unused)) to_us(uint64_t ticks)
 {
-	return ticks * 10 / 192;	/* 19.2 MHz */
+	uint64_t f;
+	__asm__ volatile("mrs %0, cntfrq_el0" : "=r"(f));
+	return ticks * 1000000 / f;	/* CNTFRQ_EL0: 19.2 MHz sweet, 13 MHz MT6785 */
 }
 
 void shim_main(uint64_t dtb)
@@ -433,3 +442,136 @@ void shim_main(uint64_t dtb)
 	stage = "done";
 	reset(40);
 }
+
+#else /* BOARD_ROSEMARY */
+
+/* ---- main (rosemary M1: paint, dump, probe, heartbeat) ---- */
+
+/* Format probe band drawn before any text: left four squares are
+ * 0xAARRGGBB words (sweet's convention), right four are the byte-swapped
+ * words. One photo of the top strip picks the format for good: correct
+ * reading is R G B Y | (swapped R G B Y). */
+static void con_colorbars(void)
+{
+	static const uint32_t col[4] = { RED, GREEN, BLUE, YELLOW };
+	const int size = 96, x0 = 24, gap = 8;
+
+	for (int i = 0; i < 4; i++) {
+		for (int y = 8; y < 8 + size; y++) {
+			volatile uint32_t *line = con_fb + y * (con_stride / 4);
+			for (int x = 0; x < size; x++) {
+				line[x0 + i * (size + gap) + x] = col[i];
+				line[x0 + (4 + i) * (size + gap) + 40 + x] =
+					__builtin_bswap32(col[i]);
+			}
+		}
+	}
+	con_set_top(8 + size + 16);
+}
+
+/* Everything LK patched into /chosen — the M0 open questions, live. */
+static void dump_fdt(uintptr_t dtb)
+{
+	uint64_t lo = 0, hi = 0, v = 0;
+	char buf[160];
+
+	con_hex2("DTB", "at=", (uint32_t)dtb, "hi=", (uint32_t)(dtb >> 32));
+	con_hex2("DTB", "magic=", dtb ? __builtin_bswap32(*(volatile uint32_t *)dtb) : 0,
+		  0, 0);
+
+	if (fdt_chosen_u64(dtb, "atag,videolfb-fb_base_l", &lo) &&
+	    fdt_chosen_u64(dtb, "atag,videolfb-fb_base_h", &hi)) {
+		uint64_t base = lo | (hi << 32);
+		con_hex2("FBATAG", "base=", (uint32_t)base, "hi=", (uint32_t)(base >> 32));
+		/* Re-point the console if LK moved the fb (sanity: inside DRAM). */
+		if (base >= 0x40000000UL && base < 0x1C0000000UL && base != FB_BASE)
+			con_rebind(base, con_w, con_h, con_stride);
+	} else {
+		con_str("FBATAG", "missing, keeping compile-time base");
+	}
+	if (fdt_chosen_u64(dtb, "atag,videolfb-vramSize", &v))
+		con_hex2("VRAM", "size=", (uint32_t)v, 0, 0);
+	if (fdt_chosen_u64(dtb, "atag,videolfb-fps", &v))
+		con_hex2("FPS", "x100=", (uint32_t)v, 0, 0);
+	if (fdt_chosen_u64(dtb, "atag,videolfb-islcm_inited", &v))
+		con_hex2("LCM", "inited=", (uint32_t)v, 0, 0);
+	if (fdt_chosen_u64(dtb, "atag,videolfb-islcmfound", &v))
+		con_hex2("LCM", "found=", (uint32_t)v, 0, 0);
+	if (fdt_chosen_str(dtb, "atag,videolfb-lcmname", buf, sizeof buf))
+		con_str("LCMNAME", buf);
+	if (fdt_chosen_str(dtb, "bootargs", buf, sizeof buf))
+		con_str("ARGS", buf);
+}
+
+/* Read-only peek at the Mali IP block. LK almost certainly leaves MFG
+ * powered down, and a read into a gated domain can hang the bus: run this
+ * LAST, only after everything else printed — a frozen screen with
+ * "MALI reading" as the last line is itself the answer. */
+static void mali_probe(void)
+{
+	con_str("MALI", "reading 0x13040000 (last step)");
+	con_hex2("MALI", "00=", rd32(MALI_BASE + 0x00), "04=", rd32(MALI_BASE + 0x04));
+	con_hex2("MALI", "08=", rd32(MALI_BASE + 0x08), "30=", rd32(MALI_BASE + 0x30));
+}
+
+/* Liveness proof: a flag block blinks and TICK lines (screen + serial)
+ * keep counting, so "screen frozen at X" vs "alive" is never ambiguous. */
+static void heartbeat(void)
+{
+	for (uint32_t n = 0;; n++) {
+		delay_ms(1000);
+		uint32_t c = (n & 1) ? RED : GREEN;
+		for (int y = 0; y < 32; y++) {
+			volatile uint32_t *l = con_fb + (con_h - 40 + y) * (con_stride / 4) + 40;
+			for (int x = 0; x < 32; x++)
+				l[x] = c;
+		}
+		if (n < 40)
+			con_hex2("TICK", "n=", n, "irq=", irq_count);
+	}
+}
+
+void shim_main(uint64_t dtb)
+{
+	uart_init();	/* serial first: it survives even a dead panel */
+	uart_puts("\n[shim] rosemary M1\n");
+
+	stage = "early";
+	con_clear(BLACK);
+	con_colorbars();
+	con_str("SHIM", "rosemary M1 diagnostics");
+	dump_fdt(dtb);
+	con_skip();
+
+	stage = "loader";
+	con_str("LOADER", loader_boot(dtb));
+	con_skip();
+
+	stage = "psci";
+	con_hex2("PSCI", "ver=", (uint32_t)smc(PSCI_VERSION, 0, 0, 0),
+		 "smccc=", (uint32_t)smc(SMCCC_VERSION, 0, 0, 0));
+	con_skip();
+
+	stage = "smp";
+	test_smp();
+	con_skip();
+
+	stage = "gic";
+	test_gic();
+	con_skip();
+
+	stage = "ufs";
+	test_ufs();
+	con_str("UFS", "probe done");
+	con_skip();
+
+	stage = "mali";
+	mali_probe();
+	con_skip();
+
+	stage = "done";
+	con_str("DONE", "M1 complete; heartbeat below");
+	heartbeat();
+}
+
+#endif /* BOARD_ROSEMARY */
