@@ -20,6 +20,20 @@ _head:
 	.globl _start
 _start:
 	msr	daifset, #0xf
+	/* MTK LK may enter with MMU and caches live (the ABL guarantee above
+	 * is Qualcomm-only). With LK's identity DRAM map VA==PA, so the
+	 * executed bytes are the same physical locations; after the disable
+	 * the shim runs truly through-to-memory: every store reaches DRAM,
+	 * the UFS DMA buffers are coherent without maintenance, and the
+	 * framebuffer paints land where the display engine reads each frame. */
+	mrs	x3, sctlr_el1
+	bic	x3, x3, #1		/* M */
+	bic	x3, x3, #4		/* C (D-cache) */
+	bic	x3, x3, #0x1000		/* I (I-cache) */
+	msr	sctlr_el1, x3
+	tlbi	vmalle1
+	dsb	sy
+	isb
 	mov	x19, x0			/* DTB pointer from ABL */
 	msr	spsel, #1
 	adr	x1, _stack_top

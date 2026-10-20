@@ -24,3 +24,9 @@ void con_str(const char *label, const char *s);
 void con_hex(const char *label, uint64_t v);
 /* label, then "a=xxxxxxxx b=xxxxxxxx" style pairs of 32-bit values */
 void con_hex2(const char *label, const char *a, uint32_t va, const char *b, uint32_t vb);
+/* big bottom-band digits: brush v as nd hex glyphs; cleared with bg first */
+void con_big_hex(uint64_t v, int nd, uint32_t fg, uint32_t bg);
+/* one status line moved to row row_no and painted there */
+void con_line(int row_no, const char *label, const char *a, uint32_t va,
+	      const char *b, uint32_t vb);
+void con_set_row(int r);

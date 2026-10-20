@@ -22,8 +22,13 @@
 /* Framebuffer: LK patches atag,videolfb into /chosen (fb_base_l/h). Geometry
  * from the kernel's own mtkfb_check_var: x_virt=1088 -> stride 4352,
  * y_virt=4800 (double buffered) inside vramSize 0x17e8000. The console
- * re-reads fb_base at runtime from the FDT; these are the fallback. */
-#define FB_BASE			0x7e605000UL
+ * re-reads fb_base at runtime from the FDT; these are the fallback.
+ * Attempt #16 proved what the panel really scans while LK's display engine
+ * is alive: 0x7bd20000 (the lk-logo layer, "mt_disp_config_fb_layer,
+ * addr = 0x7bd20000", pitch 4352) — the atag fb (0x7e605000) and LK's
+ * decompressed logo buffer (0x7a320000) are NOT scanned. Kept as the
+ * fallback dump too; dump_fdt no longer rebinds. */
+#define FB_BASE			0x7bd20000UL
 #define FB_W			1080
 #define FB_H			2400
 #define FB_STRIDE		4352	/* 1088 * 4 (kernel log, M0) */

@@ -24,6 +24,7 @@ mkdir -p out "$OUT"
 
 DEFINES=""
 [ "$BOARD" = rosemary ] && DEFINES="-DBOARD_ROSEMARY"
+[ "${MIN:-0}" = 1 ] && DEFINES="$DEFINES -DSHIM_MIN"
 
 # --- toolchain discovery -------------------------------------------------
 find_tool() {
@@ -62,7 +63,7 @@ fi
 
 CFLAGS="-O2 -ffreestanding -nostdlib -fno-pic -mgeneral-regs-only -mstrict-align -fno-stack-protector -Wall -Wextra $DEFINES"
 
-SRCS="start.S shim.c console.c mmu.c fdt.c loader.c ufs.c uart.c"
+SRCS="start.S shim.c console.c mmu.c fdt.c loader.c ufs.c uart.c cache.c"
 for f in $SRCS; do
 	case "$f" in
 	*.S) $CC $CFLAGS -c "$f" -o "$OUT/${f%.*}.o" ;;		# -mllvm: C only
@@ -75,14 +76,14 @@ done
 # Catch every load-time-resolved class, not just ABS64: GLOB_DAT/GOT forms
 # (weak references) and jump slots are link-time VAs just as fatal here.
 abs=$($READELF -r "$OUT"/shim.o "$OUT"/console.o "$OUT"/mmu.o "$OUT"/fdt.o \
-	"$OUT"/loader.o "$OUT"/ufs.o "$OUT"/uart.o \
+	"$OUT"/loader.o "$OUT"/ufs.o "$OUT"/uart.o "$OUT"/cache.o \
 	| grep -cE "ABS64|GLOB_DAT|JUMP_SLOT|GOT_PAGE|GOT_LO12" || true)
 [ "$abs" = 0 ] || { echo "error: $abs load-time relocations in C objects" >&2; exit 1; }
 
 # -N (omagic): text writable, no page gaps; lld accepts it too.
 $LINK $CFLAGS -static -T shim.ld -Wl,--build-id=none $NO_WARN_RWX -Wl,-N \
 	"$OUT"/start.o "$OUT"/shim.o "$OUT"/console.o "$OUT"/mmu.o "$OUT"/fdt.o \
-	"$OUT"/loader.o "$OUT"/ufs.o "$OUT"/uart.o -o "$OUT/shim.elf"
+	"$OUT"/loader.o "$OUT"/ufs.o "$OUT"/uart.o "$OUT"/cache.o -o "$OUT/shim.elf"
 $OBJCOPY -O binary "$OUT/shim.elf" "$OUT/Image"
 # LK copies the file; pad to image_size so .bss/stacks exist as zeroed bytes.
 size_hex=$($NM "$OUT/shim.elf" | awk '$3=="_end"{print $1}')

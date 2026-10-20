@@ -134,3 +134,79 @@ void con_hex2(const char *label, const char *a, uint32_t va, const char *b, uint
 	row++;
 	con_nl();
 }
+
+/* ---- Big 3x5 dot-matrix hex band (for phone-screen readout: the serial
+ * console and the DRAM backchannel are both dead ends, but the panel is
+ * alive — the shim paints its live state where the user's eyes are the
+ * UART). Band sits at the bottom of the frame; cell = 24 px, a digit is
+ * 72x120 px, and 8 digits span 8*(3+1)*24 = 768 px. */
+
+#define BIG_CELL	24
+#define BIG_YS		(con_h - BIG_CELL * 5 - 48)
+
+static const unsigned char big35[16][5] = {
+	{7, 5, 5, 5, 7},	/* 0 */
+	{2, 2, 2, 2, 2},	/* 1 */
+	{7, 1, 7, 4, 7},	/* 2 */
+	{7, 1, 7, 1, 7},	/* 3 */
+	{5, 5, 7, 1, 1},	/* 4 */
+	{7, 4, 7, 1, 7},	/* 5 */
+	{7, 4, 7, 5, 7},	/* 6 */
+	{7, 1, 1, 1, 1},	/* 7 */
+	{7, 5, 7, 5, 7},	/* 8 */
+	{7, 5, 7, 1, 7},	/* 9 */
+	{7, 5, 7, 5, 5},	/* A */
+	{6, 5, 6, 5, 6},	/* B */
+	{7, 4, 4, 4, 7},	/* C */
+	{6, 5, 5, 5, 6},	/* D */
+	{7, 4, 7, 4, 7},	/* E */
+	{7, 4, 7, 4, 4},	/* F */
+};
+
+static void rect_fill(unsigned x, unsigned y, unsigned w, unsigned h, uint32_t c)
+{
+	for (unsigned yy = y; yy < y + h && yy < con_h; yy++) {
+		volatile uint32_t *line = con_fb + yy * (con_stride / 4) + x;
+		for (unsigned xx = 0; xx < w && x + xx < con_w; xx++)
+			line[xx] = c;
+	}
+}
+
+void con_big_hex(uint64_t v, int nd, uint32_t fg, uint32_t bg)
+{
+	rect_fill(0, BIG_YS - 24, con_w, con_h - BIG_YS + 24, bg);
+	unsigned x = MARGIN;
+	unsigned yb = BIG_YS;
+	for (int d = 0; d < nd; d++) {
+		unsigned n = (unsigned)((v >> (4 * (nd - 1 - d))) & 0xf);
+		for (int r = 0; r < 5; r++) {
+			unsigned mask = big35[n][r];
+			for (int c = 0; c < 3; c++)
+				if (mask & (4u >> c))
+					rect_fill(x + c * BIG_CELL, yb + r * BIG_CELL,
+						  BIG_CELL - 2, BIG_CELL - 2, fg);
+		}
+		x += 4 * BIG_CELL;
+	}
+}
+
+/* One status line pinned to row row_no: label, then name=xxxxxxxx pairs. */
+void con_line(int row_no, const char *label, const char *a, uint32_t va,
+	      const char *b, uint32_t vb)
+{
+	char buf[17];
+	int col = put_str(0, label, YELLOW);
+	col = col < LABEL_COLS ? LABEL_COLS : col + 1;
+	col = put_str(col, a, YELLOW);
+	fmt_hex(buf, va, 8);
+	col = put_str(col, buf, WHITE);
+	col = put_str(col + 1, b, YELLOW);
+	fmt_hex(buf, vb, 8);
+	put_str(col, buf, WHITE);
+	row = row_no;
+}
+
+void con_set_row(int r)
+{
+	row = r;
+}

@@ -16,6 +16,7 @@
 #include "ufs.h"
 #include "fdt.h"
 #include "uart.h"
+#include "cache.h"
 
 #define GICR_TYPER		0x08
 #define GICR_WAKER		0x14
@@ -467,6 +468,88 @@ static void spm_wdt_rearm(void)
 	smc(0xC200022AUL, 8, 1, 30);	/* SPM_ARGS_PCM_WDT=8, enable, 30 s */
 }
 
+/* ---- PDM backchannel (attempt #9): the shim has no writeable channel
+ * (UFS writes never land) — but 0x4d010000 is LK's "persistent ram zone"
+ * (112130 B), holds the last kernel boot log and provably survives the
+ * ~19-20 s reset cycles (~40 min of them, `fastboot oem lkmsg` still
+ * prints it). LK never writes there, so the shim does: ASCII-hex rows in
+ * each cycle's own slot, then one `fastboot oem lkmsg` after a fastboot
+ * catch recovers the whole per-cycle timeline of PCM_WDT/TOPRGU state.
+ *
+ * Layout: zone [0x4d010000 .. 0x4d01b642); the top 0x1600 B (0x4d01a000..
+ * 0x4d01b600) is 22 slots of 256 B, slot c ascending; each slot 256 B =
+ * rows 0..3 of 64 chars:
+ *   "SV9" cycle(2) stage(2) fail(2) tick(8) pcmwdt(8) wdtout(8)
+ *        toprgu(8) nonrst0(8) extra(8) cycle_again(6) '!' -> 64 chars.
+ * tick/timebase: cntvct 13 MHz. Per-cycle count reconstructed from the
+ * inline cycle stamps. */
+#define PDM_ZONE	0x4d010000UL
+#define PDM_SLOTS	22
+#define PDM_SLOT0	(PDM_ZONE + 0x1a000UL)
+static uint32_t pdm_cycle;	/* runs across resets, seeded from DRAM */
+
+static void pdm_hexn(char *p, uint64_t v, int n)
+{
+	for (int i = 0; i < n; i++)
+		p[i] = "0123456789ABCDEF"[(v >> ((n - 1 - i) * 4)) & 0xf];
+}
+
+static void pdm_row(int stage, int fail, uint64_t extra)
+{
+	void *slot = (void *)(PDM_SLOT0 + 0x100UL * (pdm_cycle % PDM_SLOTS));
+	int row = stage & 3;
+	uint64_t *end = (uint64_t *)((char *)slot + 64 * row);
+	char buf[64];
+	int tick_i = 9, wdt_i = 17, wdto_i = 25, toprgu_i = 33, nonrst_i = 41, extra_i = 49, cycle_i = 57;
+	uint64_t t;
+
+	buf[0] = 'S'; buf[1] = 'V'; buf[2] = '9';
+	pdm_hexn(buf + 3, pdm_cycle, 2);
+	pdm_hexn(buf + 5, stage, 2);
+	pdm_hexn(buf + 7, fail, 2);
+	__asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(t));
+	pdm_hexn(buf + tick_i, t, 8);
+	/* PCM_WDT_VAL (0x10006024), PCM_WDT_OUT (0x1000612c) */
+	pdm_hexn(buf + wdt_i, *(volatile uint32_t *)0x10006024UL, 8);
+	pdm_hexn(buf + wdto_i, *(volatile uint32_t *)0x1000612cUL, 8);
+	pdm_hexn(buf + toprgu_i, *(volatile uint32_t *)0x10007000UL, 8);
+	pdm_hexn(buf + nonrst_i, *(volatile uint32_t *)0x10007020UL, 8);
+	pdm_hexn(buf + extra_i, extra, 8);
+	pdm_hexn(buf + cycle_i, pdm_cycle, 6);
+	buf[63] = '!';
+	for (int i = 0; i < 8; i++)
+		end[i] = *(uint64_t *)(buf + i * 8);
+	cache_cleaninv((void *)end, 64);
+}
+
+static void pdm_cycle_begin(void)
+{
+	/* The slot's last field carries its own cycle stamp, so the newest
+	 * cycle wins no matter where the shim last booted. Drop the whole
+	 * slot band from cache first: read fresh DRAM, not stale lines
+	 * that survived in cache across the reset. */
+	cache_cleaninv((void *)PDM_SLOT0, 256UL * PDM_SLOTS);
+	uint32_t best = 0; int found = 0;
+	for (int i = 0; i < PDM_SLOTS; i++) {
+		volatile char *slot = (volatile char *)(PDM_SLOT0 + 0x100UL * i);
+		if (slot[0] == 'S' && slot[1] == 'V' && slot[2] == '9') {
+			uint32_t c = 0;
+			for (int j = 57; j < 63; j++) {
+				char ch = slot[j];
+				c = (ch <= '9') ? c * 16 + (unsigned)(ch - '0')
+					: (ch >= 'A' && ch <= 'F') ? c * 16 + (unsigned)(ch - 'A' + 10)
+					: c;
+			}
+			if (!found || c > best) { best = c; found = 1; }
+		}
+	}
+	pdm_cycle = found ? best + 1 : 0;
+	void *slot = (void *)(PDM_SLOT0 + 0x100UL * (pdm_cycle % PDM_SLOTS));
+	for (volatile uint64_t *p = slot; p < (volatile uint64_t *)((char *)slot + 256); p++)
+		*p = 0;
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
 /* TOPRGU kick: 32-bit store with the RST key, exactly like the preloader's
  * own kick instruction sequence (str 0x1971 -> [0x10007008]). Harmless while
  * the TOPRGU is off; kept because it can only ever help. */
@@ -512,9 +595,10 @@ static void dump_fdt(uintptr_t dtb)
 	    fdt_chosen_u64(dtb, "atag,videolfb-fb_base_h", &hi)) {
 		uint64_t base = lo | (hi << 32);
 		con_hex2("FBATAG", "base=", (uint32_t)base, "hi=", (uint32_t)(base >> 32));
-		/* Re-point the console if LK moved the fb (sanity: inside DRAM). */
-		if (base >= 0x40000000UL && base < 0x1C0000000UL && base != FB_BASE)
-			con_rebind(base, con_w, con_h, con_stride);
+		/* Attempt #16: do NOT rebind. The panel scans the lk-logo
+		 * fb (now the compile-time FB_BASE), not the atag address —
+		 * console text painted at the atag fb was invisible on
+		 * screen. The value below is the report. */
 	} else {
 		con_str("FBATAG", "missing, keeping compile-time base");
 	}
@@ -566,6 +650,13 @@ static void heartbeat(void)
 		wdt_kick();
 		spm_wdt_rearm();
 		delay_ms(1000);
+		/* live readouts: big PCM_WDT band + seconds counter, every second */
+		con_line(40, "WDT", "val=", *(volatile uint32_t *)0x10006024UL,
+			 "out=", *(volatile uint32_t *)0x1000612cUL);
+		con_line(41, "TOP", "rgu=", *(volatile uint32_t *)0x10007000UL,
+			 "nr2=", *(volatile uint32_t *)0x10007020UL);
+		con_line(42, "SEC", "cnt=", n, "fc=", ufs_failcode());
+		con_big_hex(*(volatile uint32_t *)0x10006024UL, 8, GREEN, BLACK);
 		uint32_t c = (n & 1) ? RED : GREEN;
 		for (int y = 0; y < 32; y++) {
 			volatile uint32_t *l = con_fb + (con_h - 40 + y) * (con_stride / 4) + 40;
@@ -610,8 +701,111 @@ static void heartbeat(void)
 	}
 }
 
+#ifdef SHIM_MIN
+/* Attempt #14: minimal liveness probe — is LK jumping to our entry AT ALL?
+ * Paints (blue screen + colorbars, red stripe at the rebound fb, green one
+ * at the compile-time fb), blinks for exactly 10 seconds, PSCI-resets.
+ * No UFS, no FDT dump, no drivers, nothing risky between entry and the
+ * paint; the cycle rhythm itself is the answer: ~15 s cycles (LK splash +
+ * 10 s) = we run; unchanged ~7 s = we never get jumped to and every bench
+ * cycle this week was LK's own boot-fail loop, not shim or bite. */
+static void shim_min_main(uint64_t dtb)
+{
+	(void)dtb;
+	/* v16: the fresh pllog shows LK's display engine scans the logo fb at
+	 * 0x7bd20000 ("lk logo: mt_disp_config_fb_layer, addr = 0x7bd20000",
+	 * pitch 4352 = 1088*4), while this console painted the atag/videolfb
+	 * address 0x7e605000 and the decompressed logo lands at 0x7a320000.
+	 * Paint all three candidates distinctively — whichever the panel
+	 * really scans changes color the moment we get control: blue first,
+	 * then green, then yellow. Entry order matters: kick+disarm TOPRGU
+	 * before any paint so a ~7-10 s watchdog cannot bite mid-test.
+	 * Then blink a corner marker on candidate 1 for 60 s (kicking WDT
+	 * every second) and PSCI-reset.
+	 *   - colors + stays alive: shim runs, watchdog controlled. M1 wins.
+	 *   - colors + still ~7 s loops: shim runs, some other bite.
+	 *   - no colors, rhythm unchanged: payload never gets control. */
+
+	wdt_kick();
+	/* disarm TOPRGU: mode key 0x22000000 with EN=0 (ground truth #7) */
+	*(volatile uint32_t *)0x10007000UL = 0x22000000UL;
+	spm_wdt_rearm();
+
+	for (int cand = 1; cand <= 3; cand++) {
+		volatile uint32_t *o = (volatile uint32_t *)FB_BASE;
+		uint32_t col = YELLOW;
+		if (cand == 1)
+			o = (volatile uint32_t *)0x7bd20000UL, col = BLUE;
+		if (cand == 2)
+			o = (volatile uint32_t *)0x7a320000UL, col = GREEN;
+		for (int y = 0; y < 2400; y++)
+			for (int x = 0; x < 1080; x++)
+				o[y * 1088 + x] = col;
+		delay_ms(1200);
+	}
+
+	for (uint32_t n = 0; n < 60; n++) {
+		volatile uint32_t *l = (volatile uint32_t *)(0x7bd20000UL +
+					    8 * 4352);
+		for (int y = 0; y < 64; y++)
+			for (int x = 0; x < 128; x++)
+				l[x] = (n & 1) ? RED : BLUE;
+		wdt_kick();
+		delay_ms(1000);
+	}
+	smc(PSCI_SYSTEM_RESET, 0, 0, 0);
+}
+#endif
+
+/*
+ * Attempt #11 entry probe: with MMU off and nothing initialized, write one
+ * SV9 record to three offsets of LK's persistent ram zone (zone start, +0x100
+ * and the v10 slot-0 band). If this row survives into `oem lkmsg` while
+ * pdm_row does not, something between entry and the probe run died; if even
+ * this row is absent, the write path itself is blocked (TZ carveout).
+ */
+static void pdm_entry_probe(void){
+	char buf[64];
+	uint64_t t;
+	__asm__ volatile("isb; mrs %0, cntvct_el0" : "=r"(t));
+	for (int i = 0; i < 64; i++)
+		buf[i] = '0' + (i & 7);
+	buf[0] = 'S'; buf[1] = 'V'; buf[2] = '9';
+	pdm_hexn(buf + 3, 0, 2);		/* cycle 0 */
+	pdm_hexn(buf + 5, 0xf0, 2);	/* stage: entry probe */
+	pdm_hexn(buf + 7, 0xf0, 2);	/* fail: entry probe */
+	pdm_hexn(buf + 9, t, 8);
+	pdm_hexn(buf + 17, *(volatile uint32_t *)0x10006024UL, 8);
+	pdm_hexn(buf + 25, *(volatile uint32_t *)0x1000612cUL, 8);
+	pdm_hexn(buf + 33, *(volatile uint32_t *)0x10007000UL, 8);
+	pdm_hexn(buf + 41, *(volatile uint32_t *)0x10007020UL, 8);
+	pdm_hexn(buf + 49, 0xf00dUL, 8);
+	pdm_hexn(buf + 57, 0, 6);
+	buf[63] = '!';
+	for (int k = 0; k < 3; k++) {
+		uint64_t *dst = (uint64_t *)(PDM_ZONE + 0x100UL * k * 256 +
+					     (k ? 0UL : 0UL));
+		uint64_t p = PDM_ZONE;
+		/* k=0 -> zone start, k=1 -> +0x100, k=2 -> +0x1a000 */
+		if (k == 2)
+			dst = (uint64_t *)PDM_SLOT0;
+		else
+			dst = (uint64_t *)(p + 0x100UL * k);
+		for (int i = 0; i < 8; i++)
+			dst[i] = *(uint64_t *)(buf + i * 8);
+		cache_cleaninv((void *)dst, 64);
+	}
+	__asm__ volatile("dsb sy" ::: "memory");
+}
+
 void shim_main(uint64_t dtb)
 {
+	pdm_entry_probe();
+
+#ifdef SHIM_MIN
+	shim_min_main(dtb);	/* never returns */
+#endif
+
 	/* Attempt #7: the SPM/PCM secure watchdog is the prime suspect for the
 	 * ~10-12 s bite (#4-#6 all measured identical ~19-20 s cycles regardless
 	 * of kick schedule). Re-arm it through the kernel's own SMC before
@@ -626,7 +820,21 @@ void shim_main(uint64_t dtb)
 	con_clear(BLACK);
 	con_colorbars();
 	con_str("SHIM", "rosemary M1 diagnostics");
+	pdm_cycle_begin();
 	dump_fdt(dtb);
+	pdm_row(0, 0, rsr("mpidr_el1"));
+	/* Screen readout (attempt #12): the eyes are the UART. */
+	con_line(40, "WDT", "val=", *(volatile uint32_t *)0x10006024UL,
+		 "out=", *(volatile uint32_t *)0x1000612cUL);
+	con_line(41, "TOP", "rgu=", *(volatile uint32_t *)0x10007000UL,
+		 "nr2=", *(volatile uint32_t *)0x10007020UL);
+	con_line(42, "SEC", "cnt=", 0, "fc=", 0);
+	con_big_hex(*(volatile uint32_t *)0x10006024UL, 8, GREEN, BLACK);
+	/* Inspect/trace (v20): the counters painted the flow cursor down into
+	 * the big-hex/blinker band; every line below OVERWROTE it. Continue
+	 * the text flow in the blank middle band so the UFS dump and the
+	 * partition walk are visible over the counters. */
+	con_set_row(14);
 	ufs_mark(10, dtb, rsr("cntfrq_el0"), irq_count);
 	/* stage 10 (FDT read): a no-op until the GPT walk below opens the
 	 * channel — the first record that can ever stick is stage 20. */
@@ -636,15 +844,27 @@ void shim_main(uint64_t dtb)
 	/* Storage second: it owns the marker channel every later stage
 	 * writes, so the GPT walk happens before anything can die. */
 	stage = "ufs";
-	test_ufs();	/* writes stage 20 itself when expdb is found */
+	test_ufs();	/* writes stage 20 itself when misc is found */
+	wdt_kick();
+	pdm_row(1, ufs_failcode(), ufs_host_hcs());
+	/* WDT clock-rate pair: two records 3 s apart, no matter what the
+	 * walk verdict was. If PCM_WDT_VAL (record f[13] low 32) advances
+	 * ~32768 tick/s between them, the secure PCM watchdog is armed and
+	 * counting — the biter named. If it is frozen, the biter is not. */
+	ufs_mark(22, 0, 0, 0);
+	pdm_row(2, 0, 0);		/* row 2: t0 of the rate pair */
+	delay_ms(3000);
+	ufs_mark(23, 0, 0, 0);
 	wdt_kick();
 	if (ufs_failcode()) {
 		/* Nothing downstream can report anything: go straight to the
 		 * verdict instead of risking a bus hang (mali) before the
 		 * coded reset runs. heartbeat() does not return. */
 		con_str("SHIM", "fail-fast");
+		pdm_row(3, ufs_failcode(), 1);
 		heartbeat();
 	}
+	pdm_row(3, ufs_failcode(), 2);
 	con_skip();
 
 	stage = "loader";
