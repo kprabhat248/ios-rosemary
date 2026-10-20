@@ -447,6 +447,35 @@ void shim_main(uint64_t dtb)
 
 /* ---- main (rosemary M1: paint, dump, probe, heartbeat) ---- */
 
+/* MTK TOPRGU @0x10007000 — ground truth from the binaries (attempt #7):
+ *  - the PRELOADER leaves the AP watchdog DISABLED before LK (mtk_wdt_mode_config:
+ *    MODE = 0x22000000 = WDT key with EN=0; kick-writes 0x1971 into RST @0x08,
+ *    all 32-bit str) — decoded from preloader.bin at 0x37c00-0x38570;
+ *  - LK (lk_a.img disassembled, 325k instructions) touches TOPRGU *never* — the
+ *    recovery-dmesg "Watchdog enabled (timeout=31 sec)" line is the KERNEL's
+ *    own mtk-wdt probe at 1.2 s, not inherited arming;
+ *  - so at shim entry the TOPRGU timer is OFF, and the ~10-12 s post-jump bite
+ *    that truncates every attempt (#4-#6, identical regardless of kick schedule)
+ *    comes from the other watchdog the kernel feeds: the SPM/PCM one, re-armed
+ *    by SMC — kernel spm_suspend.c: "set 30 seconds for PCM_WDT during AP to
+ *    ATF" = SMC_CALL(ARGS, SPM_ARGS_PCM_WDT, 1, 30) on
+ *    MTK_SIP_KERNEL_SPM_ARGS = 0xC200022A (aarch64 SIP id, mtk_secure_api.h),
+ *    and disarmed on suspend exit with (8, 0, 0). Our shim never made that
+ *    call, so the secure timer expired with nobody feeding it. */
+static void spm_wdt_rearm(void)
+{
+	smc(0xC200022AUL, 8, 1, 30);	/* SPM_ARGS_PCM_WDT=8, enable, 30 s */
+}
+
+/* TOPRGU kick: 32-bit store with the RST key, exactly like the preloader's
+ * own kick instruction sequence (str 0x1971 -> [0x10007008]). Harmless while
+ * the TOPRGU is off; kept because it can only ever help. */
+static void wdt_kick(void)
+{
+	*(volatile uint32_t *)0x10007008UL = 0x1971;
+}
+
+
 /* Format probe band drawn before any text: left four squares are
  * 0xAARRGGBB words (sweet's convention), right four are the byte-swapped
  * words. One photo of the top strip picks the format for good: correct
@@ -515,10 +544,27 @@ static void mali_probe(void)
 }
 
 /* Liveness proof: a flag block blinks and TICK lines (screen + serial)
- * keep counting, so "screen frozen at X" vs "alive" is never ambiguous. */
+ * keep counting, so "screen frozen at X" vs "alive" is never ambiguous.
+ * The verdict is whether the marker WRITES verified (ufs_mark_ok), not
+ * merely whether the GPT walk found expdb — attempt #3 showed the walk
+ * can succeed while nothing lands on disk (sector-0 was clobbered by the
+ * next LK boot's AEE table):
+ *   - writes verified -> kick every second: the run NEVER falls back
+ *     (screen stays dark forever until a manual power key);
+ *   - writes dead     -> a deliberate PSCI reset after the F-coded delay:
+ *     the phone loops on the logo and never reaches Android — the cycle
+ *     length IS the "which stage failed" answer (table below).
+ * Attempt #5 slept between kicks with WFI on the vtimer (thermal guess)
+ * and its cycles still measured #4's ~19-20 s — meaning the run stalled
+ * before the first kick of the delay loop: the timer IRQ never woke us.
+ * No more interrupts: kick, busy-wait on cntpct, repeat. The verdict
+ * arrives inside the first minute, so the ~18-min thermal budget that
+ * motivated the WFI no longer applies. */
 static void heartbeat(void)
 {
 	for (uint32_t n = 0;; n++) {
+		wdt_kick();
+		spm_wdt_rearm();
 		delay_ms(1000);
 		uint32_t c = (n & 1) ? RED : GREEN;
 		for (int y = 0; y < 32; y++) {
@@ -528,11 +574,51 @@ static void heartbeat(void)
 		}
 		if (n < 40)
 			con_hex2("TICK", "n=", n, "irq=", irq_count);
+		if (n % 60 == 0)
+			ufs_mark(90 + (n / 60 > 8 ? 8 : n / 60), irq_count, n, 0);
+		if (!ufs_mark_ok()) {
+			/*
+			 * Decode table (user times logo-to-logo; LK boots the
+			 * logo ~6 s each cycle, so cycle ≈ delay + ~8 s):
+			 *   cycle ~28 s -> F1 host/list never came up
+			 *   cycle ~36 s -> F2 every read encoding rejected
+			 *   cycle ~44 s -> F3 GPT header garbage
+			 *   cycle ~52 s -> F4 entries/expdb unreadable
+			 *   cycle ~60 s -> F5 walk fine, no write landed
+			 *   ~19-20 s    -> the SPM/PCM SMC re-arm had no effect
+			 *                  against the bite (attempt #7's
+			 *                  question; next suspect: SSPM WDT
+			 *                  whose reset path ignores the AP)
+			 *   dark forever + no markers on disk -> mali probe
+			 *                  hung the bus (fail-fast skipped it
+			 *                  only when a fail code was set)
+			 *   dark forever + heartbeat marks on disk -> the
+			 *                  clean success path (writes land).
+			 * Each second of the delay kicks, so LK's WDT cannot
+			 * truncate the encoding when the kick register is live.
+			 */
+			uint32_t fail = ufs_failcode();
+			if (fail < 1 || fail > 5)
+				fail = 5;
+			for (uint32_t s = 0; s < 20 + (fail - 1) * 8; s++) {
+				wdt_kick();
+				spm_wdt_rearm();
+				delay_ms(1000);
+			}
+			smc(PSCI_SYSTEM_RESET, 0, 0, 0);
+		}
 	}
 }
 
 void shim_main(uint64_t dtb)
 {
+	/* Attempt #7: the SPM/PCM secure watchdog is the prime suspect for the
+	 * ~10-12 s bite (#4-#6 all measured identical ~19-20 s cycles regardless
+	 * of kick schedule). Re-arm it through the kernel's own SMC before
+	 * anything else; kick the TOPRGU too — while it is off this is a no-op,
+	 * and if some path re-arms it later it is another layer of cover. */
+	spm_wdt_rearm();
+	wdt_kick();
 	uart_init();	/* serial first: it survives even a dead panel */
 	uart_puts("\n[shim] rosemary M1\n");
 
@@ -541,35 +627,66 @@ void shim_main(uint64_t dtb)
 	con_colorbars();
 	con_str("SHIM", "rosemary M1 diagnostics");
 	dump_fdt(dtb);
+	ufs_mark(10, dtb, rsr("cntfrq_el0"), irq_count);
+	/* stage 10 (FDT read): a no-op until the GPT walk below opens the
+	 * channel — the first record that can ever stick is stage 20. */
+	wdt_kick();
+	con_skip();
+
+	/* Storage second: it owns the marker channel every later stage
+	 * writes, so the GPT walk happens before anything can die. */
+	stage = "ufs";
+	test_ufs();	/* writes stage 20 itself when expdb is found */
+	wdt_kick();
+	if (ufs_failcode()) {
+		/* Nothing downstream can report anything: go straight to the
+		 * verdict instead of risking a bus hang (mali) before the
+		 * coded reset runs. heartbeat() does not return. */
+		con_str("SHIM", "fail-fast");
+		heartbeat();
+	}
 	con_skip();
 
 	stage = "loader";
 	con_str("LOADER", loader_boot(dtb));
+	ufs_mark(30, irq_count, 0, 0);
+	wdt_kick();
 	con_skip();
 
 	stage = "psci";
-	con_hex2("PSCI", "ver=", (uint32_t)smc(PSCI_VERSION, 0, 0, 0),
+	uint64_t pv = smc(PSCI_VERSION, 0, 0, 0);
+	con_hex2("PSCI", "ver=", (uint32_t)pv,
 		 "smccc=", (uint32_t)smc(SMCCC_VERSION, 0, 0, 0));
+	ufs_mark(40, pv, irq_count, 0);
+	wdt_kick();
 	con_skip();
 
 	stage = "smp";
 	test_smp();
+	{
+		uint64_t m = 0;
+		for (int i = 0; i < NR_CPUS; i++)
+			if (sec_mpidr[i])
+				m |= 1ULL << i;
+		ufs_mark(50, m, 0, 0);	/* cores that really ran secondary_main */
+	}
+	wdt_kick();
 	con_skip();
 
 	stage = "gic";
 	test_gic();
-	con_skip();
-
-	stage = "ufs";
-	test_ufs();
-	con_str("UFS", "probe done");
+	ufs_mark(60, irq_count, irq_other, irq_last);
+	wdt_kick();
 	con_skip();
 
 	stage = "mali";
+	ufs_mark(70, 0, 0, 0);	/* 70 = about to peek; a bus hang leaves 70 */
 	mali_probe();
+	ufs_mark(71, 0, 0, 0);	/* 71 = the peek returned */
 	con_skip();
 
 	stage = "done";
+	ufs_mark(99, irq_count, 0, 0);
 	con_str("DONE", "M1 complete; heartbeat below");
 	heartbeat();
 }
