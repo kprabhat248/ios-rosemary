@@ -11,6 +11,7 @@
 #include "console.h"
 #include "fdt.h"
 #include "loader.h"
+#include "ufs.h"
 
 #define BOOT_LINE_LENGTH	608
 #define PAGE_16K		0x4000UL
@@ -109,6 +110,12 @@ const char *loader_boot(uintptr_t dtb)
 	}
 	con_hex2("SEGS", "n=", p->nsegs, "end=", p->kernel_end + pa_of_va_base);
 
+	/* Everything below ENTRY prints past the console's last visible row, so
+	 * the mark band is the only readable trail: 0x18 = segments copied,
+	 * 0x19 = about to jump, 0x1A = the entry call returned. A cross-cycle
+	 * photo of MPREV shows which stage the previous boot reached. */
+	ufs_mark(0x18, rd_end, pa_of_va_base, p->nsegs);
+
 	/* ADT, then boot_args, behind the kernel; everything below topOfKernelData is ours. */
 	uintptr_t adt_pa = p->kernel_end + pa_of_va_base;
 	copy64(adt_pa, rd_start + p->adt_off, p->adt_size);
@@ -140,8 +147,10 @@ const char *loader_boot(uintptr_t dtb)
 	con_hex("JUMP", entry_pa);
 	con_str("XNU", "jumping (fbcon clears screen)");
 
+	ufs_mark(0x19, entry_pa, (uint32_t)con_fb, 0);
 	/* Everything was written with the MMU and caches off; drop any stale I-cache lines too. */
 	__asm__ volatile("dsb sy; ic iallu; dsb sy; isb" ::: "memory");
 	((xnu_entry_t)entry_pa)(ba_pa);
+	ufs_mark(0x1a, 0, 0, 0);
 	return "xnu returned";
 }
