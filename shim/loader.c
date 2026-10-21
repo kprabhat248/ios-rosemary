@@ -147,21 +147,16 @@ const char *loader_boot(uintptr_t dtb)
 	ufs_mark(0x30, bootzone_pa, (uint32_t)ck, (uint32_t)(ck >> 32));
 	ufs_sticky(0x30);	/* v47: the 0x24 pre-jump mark and everything
 				 * after may not overwrite the checksum */
-	/* v51: PTW0 = 0101184003 confirmed on warm cycles (v50 c2/c3) --
-	 * the first L2E store lands. Rows 11-17 now probe the L3: the
-	 * second L2 desc (QEMU: 0101188003 at +0x7f00) and the nonzero
-	 * scan of the L3 window (QEMU's block PTEs 0100000601 land
-	 * from +0x8270/+0x8400 on). L3 all zero = the wall is before
-	 * the L3 fill loop; L3 PTEs present = it is after. */
-	volatile const uint64_t *zt =
-		(volatile const uint64_t *)(bootzone_pa + 0x7f00);
-	con_line(11, "PT2  ", "lo=", (uint32_t)zt[0],
-		 "hi=", (uint32_t)(zt[0] >> 32));
+	/* v52: PT2 row died to the WDT auto print (row 11) -- dropped.
+	 * L3 PTEs confirmed in DRAM (z8270, z8400-8420 = QEMU-identical).
+	 * The question now: how deep the 191-PTE fill went. Backward
+	 * scan of the L3 window (+0x8000): NZ0 = the deepest nonzero
+	 * word. QEMU's complete run ends at z89f8. */
 	static const char hx[] = "0123456789ABCDEF";
 	volatile const uint64_t *zh =
 		(volatile const uint64_t *)(bootzone_pa + 0x8000);
 	int nz = 0;
-	for (uint32_t o = 0; o < 4096 && nz < 6; o++) {
+	for (int32_t o = 4095; o >= 0 && nz < 6; o--) {
 		if (!zh[o])
 			continue;
 		char tag[10];
