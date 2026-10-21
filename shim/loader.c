@@ -101,6 +101,40 @@ const char *loader_boot(uintptr_t dtb)
 	if (rd_end > p->phys_base && rd_start < p->phys_base + p->mem_size)
 		return "ramdisk overlaps kernel memory";
 
+	/* v43 PT readback: the kernel's _start builds its early page tables at
+	 * x25 = adrp (PC-relative, MMU off) — at runtime a PA fixed by this
+	 * build. If the PREVIOUS cycle's kernel reached those stores before its
+	 * silent hang and warm-DRAM survives the WDT reset, this cycle reads
+	 * exactly those bytes here — BEFORE our copy64 overwrites the region.
+	 * bootzone_pa = ((sfc_pa+0x68)&~0xFFF) + (imm21 from the adrp word)<<12,
+	 * with the adrp word read back from the payload and asserted. */
+	uintptr_t sfc_va_ = p->entry_va + 0x1C64;
+	const struct payload_seg *s0 = &p->segs[0];
+	uint64_t ploff = s0->file_off + (sfc_va_ + 0x68 - s0->vmaddr);
+	uint32_t adrp_w = 0;
+	{
+		volatile const uint32_t *pw = (volatile const uint32_t *)(rd_start + ploff);
+		adrp_w = pw[0];
+		if (adrp_w != 0xF0FFE779u)
+			return "PT readback: adrp x25 site mismatch";
+	}
+	uint32_t immlo = (adrp_w >> 29) & 3;
+	uint32_t immhi = (adrp_w >> 5) & 0x7FFFF;
+	uint32_t imm21u = (immhi << 2) | immlo;
+	/* treat imm21 as signed */
+	uint64_t imm21s = imm21u;
+	if (imm21u & (1u << 20))
+		imm21s -= (1ull << 21);
+	uintptr_t bootzone_pa = ((sfc_va_ + 0x68 + pa_of_va_base) & ~(uintptr_t)0xFFF)
+				+ ((uintptr_t)imm21s << 12);
+	uint64_t ck = 0;
+	for (uint64_t i = 0; i < 32 * 1024; i += 8)
+		ck += *(volatile const uint64_t *)(bootzone_pa + i);
+	con_hex2("PTBACK", "ba=", (uint32_t)bootzone_pa, "hi=",
+		 (uint32_t)(bootzone_pa >> 32));
+	con_hex2("PTCK  ", "lo=", (uint32_t)ck, "hi=", (uint32_t)(ck >> 32));
+	ufs_mark(0x30, bootzone_pa, (uint32_t)ck, (uint32_t)(ck >> 32));
+
 	for (uint32_t i = 0; i < p->nsegs; i++) {
 		const struct payload_seg *s = &p->segs[i];
 		uintptr_t dst = s->vmaddr + pa_of_va_base;
@@ -109,7 +143,6 @@ const char *loader_boot(uintptr_t dtb)
 			zero64(dst + ((s->file_size + 7) & ~7UL), s->vmsize - ((s->file_size + 7) & ~7UL));
 	}
 	con_hex2("SEGS", "n=", p->nsegs, "end=", p->kernel_end + pa_of_va_base);
-
 	/* Everything below ENTRY prints past the console's last visible row, so
 	 * the mark band is the only readable trail: 0x18 = segments copied,
 	 * 0x19 = about to jump, 0x1A = the entry call returned. A cross-cycle
