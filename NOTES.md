@@ -1,11 +1,15 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
 ## >>> rosemary-m1 handoff (2026-10-21) — read first <<<
-QEMU bring-up of the rosemary (Redmi Note 10S, MT6785) tree reached
-qi2-parity: full boot to the known-good `IOFindBSDRoot: md0` terminal with
-a pristine kernel — Skywalk self-tests, SWEET CPU 1/1, AppleCLCD, AMFI,
-HFS, DLIL (photos `research/photos/qemu/rosemary-ZG2-*.png`, artifact
-`research/log.md` through 2026-10-21). Facts a next agent needs:
+QEMU bring-up of the rosemary (Redmi Note 10S, MT6785) tree passed
+qi2-parity and now reaches **USERSPACE**: a case-sensitive HFS+ RAM-disk
+root with `/dev` mounts (hfs + devfs), `/dev/console` works, and
+`tools/sweet-init` execs as PID 1 — `*** SWEET userspace: init running
+as PID 1 ***` followed by the 5 s heartbeat for a whole 300-s window
+(qUG1: 73+ heartbeats, no panic; qUG1 = ZG2 ADT + `xnu/out-ab2` +
+`--ramdisk /tmp/root.dmg`, cmdline adds `wdt=-1`). Photos
+`research/photos/qemu/rosemary-qUG1-*.png` / `rosemary-ZGroot2-*.png`,
+artifact `research/log.md` through 2026-10-21. Facts a next agent needs:
 - Variant Y vehicles: pristine rosemary ADT + gic reg bases 0x07000000/
   0x070a0000 (absolute; +soc algebra → qemu's real GIC) + fbcon →
   0x9c000000/4320 for post-EARLY visibility. Harness-only; phone ADT keeps
@@ -20,8 +24,43 @@ HFS, DLIL (photos `research/photos/qemu/rosemary-ZG2-*.png`, artifact
 - Eliminated as stall suspects at this depth (QEMU, one delta per run):
   `/cpus` 1–7, cpu0 freq values, `sweet-ufs` node, gic reg sizes, dram
   pair, root compatible tail. All left pristine in the committed tree.
-- Next QEMU gradient: `cpus=8` (SMP/PSCI), then md0 → real root via the
-  phone payload's ramdisk. Phone-side M3 work unchanged: the pre-console
+- md0 → real root is DONE in the harness (both looks see this; ADT/kernel
+  must carry no md0-blocking content): `mkpayload --ramdisk <hfs.img>`
+  appends the image as a segment and writes its own ADT `/chosen/memory-map`
+  `RAMDisk` entry; `rd=md0` mounts it. The image MUST contain `/dev` —
+  `devfs_kernel_mount: kernel_mount failed: 2` = ENOENT without it (fresh
+  hdiutil volumes have no `/dev`; the sweet-era `root-hfs.img` did) —
+  and `/sbin/launchd`. Root image recipe on macOS (no Linux kit needed):
+  `hdiutil create -size 8m -fs "Case-sensitive HFS+" -volname SweetRoot
+  -layout NONE` gives a raw unwrapped HFS+ volume (HX v5 header at
+  offset 1024, no GPT wrapper — a partitioned dmg does NOT mount from
+  block 0); attach `-readwrite`, place the init, `mkdir /dev`.
+  `tools/sweet-init` builds on a Mac: `clang -arch arm64 -c
+  tools/sweet-init.S` + `tools/mkinit.py` (same ad-hoc-signed Mach-O).
+- Long userspace runs need the boot-arg `wdt=-1`: without it the
+  DEVELOPMENT sched-hygiene interrupt-duration watchdog panics at
+  ~110 s("Processing of an interrupt (type = 2, handler address =
+  <rtclock_intr>, vector = 0) took 68,947,076 ns (timeout = 65,536,000
+  ns) @machine_routines_common.c:893"). That knob's kernel effect —
+  sched hygiene debug off — is what NOTES.md L154 names for the phone.
+- Also re-evaluated in this round: the old `IOFindBSDRoot: md0 not
+  configured` "terminal" is NOT a failure — the panic text prints and
+  the boot continues (print-and-continue); the console habitually goes
+  quiet right after `dlil_init: … Proceeding.` in every kernel/tree.
+  Tick counts and Data-Abort counts are NOT verdicts once paging runs
+  (`__bcopyout`/`__bcopyinstr` faults at FAR 0x4000 = handled
+  copyin/copyout faults on bad user VAs); always read the whole fb
+  window (wrapping 50-row ring).
+- Next QEMU gradient: `cpus=8` is a named wall for the harness only:
+  qemu as qemu-sweet.py runs it (`-M virt,gic-version=3 -smp 1`, secure
+  off, `-device loader,cpu-num=0`) has no EL3, so 0065's PSCI `CPU_ON`
+  `smc #0` faults UNDEF (ELR 0xfffffe0007a6463c inside
+  `sweet_psci_cpu_on`; 12 clean IRQs either side). Options: an
+  amenable-conduit option in 0065 (that file is amendable; only 0016's
+  hunk is off-limits) such as `hvc #0` for the harness (qemu's own PSCI
+  is HVC) + `qemu-sweet.py -smp 8` with parked secondaries — or accept
+  the phone as the cpus=8 vehicle (0078 already does all 8 on the
+  phone). Phone-side M3 work unchanged: the pre-console
   freeze (dies before EARLY 1; IMG_6511 loader-jump-then-freeze) needs the
   v29 shim exception-trap image at the next fastboot window; slot-a only,
   readback backup first (research/m1-boot1/).
