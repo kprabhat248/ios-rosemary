@@ -147,11 +147,8 @@ const char *loader_boot(uintptr_t dtb)
 	ufs_mark(0x30, bootzone_pa, (uint32_t)ck, (uint32_t)(ck >> 32));
 	ufs_sticky(0x30);	/* v47: the 0x24 pre-jump mark and everything
 				 * after may not overwrite the checksum */
-	/* v52: PT2 row died to the WDT auto print (row 11) -- dropped.
-	 * L3 PTEs confirmed in DRAM (z8270, z8400-8420 = QEMU-identical).
-	 * The question now: how deep the 191-PTE fill went. Backward
-	 * scan of the L3 window (+0x8000): NZ0 = the deepest nonzero
-	 * word. QEMU's complete run ends at z89f8. */
+	/* v53: NZ0 (deepest) was erased ~1s post-print in v52 (row 12).
+	 * Print order reversed: deepest word LAST at row 17. */
 	static const char hx[] = "0123456789ABCDEF";
 	volatile const uint64_t *zh =
 		(volatile const uint64_t *)(bootzone_pa + 0x8000);
@@ -166,7 +163,7 @@ const char *loader_boot(uintptr_t dtb)
 		tag[5] = hx[(bytes >> 12) & 0xF]; tag[6] = hx[(bytes >> 8) & 0xF];
 		tag[7] = hx[(bytes >> 4) & 0xF]; tag[8] = hx[bytes & 0xF];
 		tag[9] = 0;
-		con_line(12 + nz, tag, "lo=", (uint32_t)zh[o],
+		con_line(17 - nz, tag, "lo=", (uint32_t)zh[o],
 			 "hi=", (uint32_t)(zh[o] >> 32));
 		nz++;
 	}
