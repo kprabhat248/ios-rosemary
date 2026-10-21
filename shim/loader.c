@@ -166,6 +166,19 @@ const char *loader_boot(uintptr_t dtb)
 	con_str("XNU", "jumping (fbcon clears screen)");
 
 	ufs_mark(0x19, entry_pa, (uint32_t)con_fb, 0);
+	/* v41: pin the four words the kernel's ldr chain reads onto rows 6-9
+	 * (the LCM inited/found/name/ARGS filler rows — always on screen). The
+	 * flowing prints put them past the last visible row, which wasted the
+	 * v40 cycle. Rows print through con_line only; row resumes untouched. */
+	con_line(6, "BA+x08", "hi=", (uint32_t)(ba->virtBase >> 32),
+		 "lo=", (uint32_t)ba->virtBase);
+	con_line(7, "BA+x10", "hi=", (uint32_t)(ba->physBase >> 32),
+		 "lo=", (uint32_t)ba->physBase);
+	con_line(8, "BA+x18", "hi=", (uint32_t)(ba->memSize >> 32),
+		 "lo=", (uint32_t)ba->memSize);
+	con_line(9, "BA+2D0", "hi=", (uint32_t)(ba->bootFlags >> 32),
+		 "lo=", (uint32_t)ba->bootFlags);
+	con_set_row(9);
 	/* v31 probes, in the order they run:
 	 *   dash "A" (right gutter, y=300) = we reached this point at all;
 	 *   stage 0x1C = dsb sy + ic iallu completed;

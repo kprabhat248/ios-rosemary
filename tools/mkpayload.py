@@ -237,25 +237,33 @@ def zero_band_patch(buf, m):
     the fb top — it appears iff the kernel reaches this loop. One word,
     assert-then-rewrite; x25's later bootzone uses all land on the fb too
     (harmless for a diag build)."""
+def zero_band_patch(buf, m):
+    """v41: fully non-corruptive zero-band witness. The zero loop consumes
+    x25 only through `mov x1,x25` (sfc+0xBC, 0xAA1903E1); x25 stays the real
+    bootzone — the page-table builder that follows (mov x1,x25 again at
+    sfc+0x128 and every petal store) keeps its original base. So patch the
+    loop's own x1 to the phone fb: same stores land in the fb, drawing a
+    ~2-row blue/red band across fb row 0 — the loop provably runs — while
+    EVERYTHING after runs intact (the kernel may simply boot). The store
+    value comes from v40: mov x0,#0 -> movz x0,#0xFFFF,lsl #16 at sfc+0xB8
+    so the band is visible on the black console."""
     entry = m['entry']
     seg = next(s for s in m['segs'] if s['vmaddr'] <= entry < s['vmaddr'] + s['filesize'])
     off = seg['fileoff'] + (entry - seg['vmaddr'])
     first, = struct.unpack_from('<I', buf, off)
     assert 0x14000000 <= first < 0x16000000, '__start is not a b'
     sfc = entry + (first & 0x3FFFFFF) * 4
-    off_site = seg['fileoff'] + (sfc - seg['vmaddr']) + 0x68
-    want, = struct.unpack_from('<I', buf, off_site)
-    assert want == 0xF0FFE779, f'v39 zero-band site mismatch: {want:#010x} != 0xF0FFE779 (adrp x25)'
-    struct.pack_into('<I', buf, off_site, 0xD2AF7A59)		# movz x25, #0x7BD2, lsl #16
-    # v40: x0 = the loop's store value (0x4891A4 = sfc+0xB8, 'mov x0,#0').
-    # Zeros on the black console are invisible; store 0xFFFF0000 alternating
-    # pixels (blue/red) instead.
+    off_x1 = seg['fileoff'] + (sfc - seg['vmaddr']) + 0xBC
+    want, = struct.unpack_from('<I', buf, off_x1)
+    assert want == 0xAA1903E1, f'v41 band-x1 site mismatch: {want:#010x} != 0xAA1903E1 (mov x1,x25)'
+    struct.pack_into('<I', buf, off_x1, 0xD2AF7A41)		# movz x1, #0x7BD2, lsl #16
+    # v40 color (kept): x0 = the loop's store value, sfc+0xB8.
     off_v0 = seg['fileoff'] + (sfc - seg['vmaddr']) + 0xB8
     want0, = struct.unpack_from('<I', buf, off_v0)
     assert want0 == 0xD2800000, f'v40 color site mismatch: {want0:#010x} != 0xD2800000 (mov x0,#0)'
     struct.pack_into('<I', buf, off_v0, 0xD2BFFFE0)		# movz x0, #0xFFFF, lsl #16
-    return dict(entry=hex(entry), sfc=hex(sfc), fileoff=hex(off_site),
-                was='adrp x25, bootzone', now='movz x25,#0x7BD2,lsl#16',
+    return dict(entry=hex(entry), sfc=hex(sfc), x1fileoff=hex(off_x1),
+                x1was='mov x1,x25', x1now='movz x1,#0x7BD2,lsl#16',
                 v0fileoff=hex(off_v0), v0was='mov x0,#0', v0now='movz x0,#0xFFFF,lsl#16')
 
 
