@@ -143,6 +143,24 @@ const char *loader_boot(uintptr_t dtb)
 	ba->memSizeActual = p->mem_size;
 	con_hex2("BOOTARG", "pa=", ba_pa, "top=", top);
 
+	/* v40: dump the exact words the kernel's sfc ldr chain reads back.
+	 * sfc does ldr x22,[x20+8] / x23,[x20+0x10] / x24,[x20+0x18] /
+	 * x26,[x20+0x2D0] right after the paint — if any of these differs from
+	 * QEMU's builder (virt_base=0xfffffe0006000000, phys_base, mem_size,
+	 * bootFlags=0), the slide/zero math goes wrong and can hang the bus
+	 * without an abort. Readback through the same volatile struct the
+	 * jump hands over. */
+	con_hex2("BA+x08", "virt=",
+		 (uint32_t)(ba->virtBase >> 32), "+lo=", (uint32_t)ba->virtBase);
+	con_hex2("BA+x10", "phys=",
+		 (uint32_t)(ba->physBase >> 32), "+lo=", (uint32_t)ba->physBase);
+	con_hex2("BA+x18", "mem=",
+		 (uint32_t)(ba->memSize >> 32), "+lo=", (uint32_t)ba->memSize);
+	con_hex2("BA+x28", "fb=",
+		 (uint32_t)(uintptr_t)con_fb, "rowb=", con_stride);
+	con_hex2("BA+2D0", "flags=",
+		 (uint32_t)(ba->bootFlags >> 32), "+lo=", (uint32_t)ba->bootFlags);
+
 	uintptr_t entry_pa = p->entry_va + pa_of_va_base;
 	con_hex("JUMP", entry_pa);
 	con_str("XNU", "jumping (fbcon clears screen)");

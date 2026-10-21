@@ -247,8 +247,16 @@ def zero_band_patch(buf, m):
     want, = struct.unpack_from('<I', buf, off_site)
     assert want == 0xF0FFE779, f'v39 zero-band site mismatch: {want:#010x} != 0xF0FFE779 (adrp x25)'
     struct.pack_into('<I', buf, off_site, 0xD2AF7A59)		# movz x25, #0x7BD2, lsl #16
+    # v40: x0 = the loop's store value (0x4891A4 = sfc+0xB8, 'mov x0,#0').
+    # Zeros on the black console are invisible; store 0xFFFF0000 alternating
+    # pixels (blue/red) instead.
+    off_v0 = seg['fileoff'] + (sfc - seg['vmaddr']) + 0xB8
+    want0, = struct.unpack_from('<I', buf, off_v0)
+    assert want0 == 0xD2800000, f'v40 color site mismatch: {want0:#010x} != 0xD2800000 (mov x0,#0)'
+    struct.pack_into('<I', buf, off_v0, 0xD2BFFFE0)		# movz x0, #0xFFFF, lsl #16
     return dict(entry=hex(entry), sfc=hex(sfc), fileoff=hex(off_site),
-                was='adrp x25, bootzone', now='movz x25,#0x7BD2,lsl#16')
+                was='adrp x25, bootzone', now='movz x25,#0x7BD2,lsl#16',
+                v0fileoff=hex(off_v0), v0was='mov x0,#0', v0now='movz x0,#0xFFFF,lsl#16')
 
 
 def build(kernel_path, adt_path, cmdline, ramdisk_path=None, beacon=None, paint=None, traparm=False, zeroband=False):
