@@ -60,10 +60,21 @@ artifact `research/log.md` through 2026-10-21. Facts a next agent needs:
   hunk is off-limits) such as `hvc #0` for the harness (qemu's own PSCI
   is HVC) + `qemu-sweet.py -smp 8` with parked secondaries — or accept
   the phone as the cpus=8 vehicle (0078 already does all 8 on the
-  phone). Phone-side M3 work unchanged: the pre-console
-  freeze (dies before EARLY 1; IMG_6511 loader-jump-then-freeze) needs the
-  v29 shim exception-trap image at the next fastboot window; slot-a only,
-  readback backup first (research/m1-boot1/).
+  phone). Phone-side M3 work READY: the v29 shim exception-trap image is
+  BUILT — `research/m1-boot1/boot-a-v29-trap.img` (67,108,864 B, sha256
+  `cd10cc3530b3ef59ba75f6a229f9c9787b7e451d6d55a38cf058441fb8682c97`;
+  payload `shim/out/payload-rosemary-v29.bin` = `xnu/out-ab2` kernel +
+  committed-pipeline ADT (carries the claim key), shim commit `8c25486`).
+  Trap semantics: every non-IRQ fault first writes a 0x1B record
+  (ELR/ESR/FAR) to the marker band, then paints the dump + a giant PC;
+  the next boot's MPREV shows `MPREV a/b` = the recorded ELR/ESR even
+  if the screen never painted. v28's artifact kept as
+  `research/m1-boot1/shim-boot-v28.img`. Flash at the next fastboot
+  window: `fastboot flash boot_a boot-a-v29-trap.img` + misc re-arm
+  (`misc-bcab-rearm-b.img`) + reboot — slot-a only, readback backup
+  first (research/m1-boot1/). If the screen stays dark and MPREV has
+  no 0x1B, the kernel took its own VBAR silently → next step is
+  xnu-side pre-fbcon instrumentation (a patch).
 - Working kernels locally: `xnu/out-ab2/kernel.development.sweet`
   (= 0016 pristine, verified 1362 ticks on qi2's tree) and
   `xnu/out/kernel.development.sweet` (older artifact, same behavior).
