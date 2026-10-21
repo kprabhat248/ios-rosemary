@@ -280,7 +280,61 @@ def zero_band_patch(buf, m):
                 v0fileoff=hex(off_v0), v0was='mov x0,#0', v0now='movz x0,#0xFFFF,lsl#16')
 
 
-def build(kernel_path, adt_path, cmdline, ramdisk_path=None, beacon=None, paint=None, traparm=False, zeroband=False):
+
+def commonpaint_patch(buf, m):
+    """Instrument common_start (TCR/TTBR/MAIR/tlbi/ic/sctlr) with beacons.
+    Each site is replaced with b cave_i; the cave stub runs the original
+    instruction, writes a distinct value (1..N) to the beacon PA 0x7BE5F800,
+    then branches back. The shim's RDBK row reports the last value written =
+    the last site reached before the wall. Sites are single instructions in
+    the (traparm-patched) kernel; this runs after traparm_patch so site2's
+    original is movz x9,#0x42."""
+    entry = m['entry']
+    seg = next(s for s in m['segs'] if s['vmaddr'] <= entry < s['vmaddr'] + s['filesize'])
+    first, = struct.unpack_from('<I', buf, seg['fileoff'] + (entry - seg['vmaddr']))
+    assert 0x14000000 <= first < 0x16000000, '__start is not a b'
+    sfc = entry + (first & 0x3FFFFFF) * 4
+    sites_va = [0xfffffe000748d380, 0xfffffe000748d38c, 0xfffffe000748d39c,
+                0xfffffe000748d3e4, 0xfffffe000748d3e8, 0xfffffe000748d3ec,
+                0xfffffe000748d3f4, 0xfffffe000748d3f8, 0xfffffe000748d3fc,
+                0xfffffe000748d400, 0xfffffe000748d428, 0xfffffe000748d43c]
+    originals = [0xD5182041, 0x9400110C, 0xD5182020, 0xD518A200, 0xD5033FDF,
+                 0xD508871F, 0xD508871F, 0xD508751F, 0xD5033F9F, 0xD5033FDF,
+                 0xD2800849, 0xD5181000]
+    assert len(sites_va) == len(originals)
+    cave_vm = 0xfffffe0007487584
+    execseg = next(s for s in m['segs'] if s['vmaddr'] <= cave_vm < s['vmaddr'] + s['vmsize'])
+    cave_off = execseg['fileoff'] + (cave_vm - execseg['vmaddr'])
+    BPA_LO, BPA_HI = 0xF800, 0x7BE5
+    n = len(sites_va)
+    for i in range(n * 7):
+        w, = struct.unpack_from('<I', buf, cave_off + i * 4)
+        assert w == 0xD503201F, 'cave word %d not nop: %#x' % (i, w)
+    for idx, (va, orig) in enumerate(zip(sites_va, originals)):
+        site_off = seg['fileoff'] + (va - seg['vmaddr'])
+        got, = struct.unpack_from('<I', buf, site_off)
+        assert got == orig, 'site %d (%#x) expected %#x got %#x' % (idx, va, orig, got)
+        val = idx + 1
+        stub_off = cave_off + idx * 7 * 4
+        words = [orig,
+                 0x52800001 | (BPA_LO << 5),
+                 0x72A00001 | (BPA_HI << 5),
+                 0x52800000 | ((val & 0xFFFF) << 5),
+                 0x72A00000 | (((val >> 16) & 0xFFFF) << 5),
+                 0xF9000020,
+                 ]
+        back = va + 4
+        here = cave_vm + (idx * 7 + 6) * 4
+        words.append(0x14000000 | (((back - (here + 4)) >> 2) & 0x3FFFFFF))
+        for i, w in enumerate(words):
+            struct.pack_into('<I', buf, stub_off + i * 4, w)
+        cave_stub_vm = cave_vm + idx * 7 * 4
+        branch = 0x14000000 | (((cave_stub_vm - (va + 4)) >> 2) & 0x3FFFFFF)
+        struct.pack_into('<I', buf, site_off, branch)
+    return dict(sites=[hex(v) for v in sites_va], values=list(range(1, n + 1)),
+                cave=hex(cave_vm), n=n)
+
+def build(kernel_path, adt_path, cmdline, ramdisk_path=None, beacon=None, paint=None, traparm=False, zeroband=False, commonpaint=False):
     buf = bytearray(open(kernel_path, 'rb').read())
     m = parse_macho(buf)
     nfix = apply_chained_fixups(buf, m)
@@ -288,12 +342,15 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None, beacon=None, paint=
     pinfo = None
     tinfo = None
     zinfo = None
+    cinfo = None
     if paint is not None:
         pinfo = paint_patch(buf, m, paint[0], paint[1])
     if traparm:
         tinfo = traparm_patch(buf, m)
     if zeroband:
         zinfo = zero_band_patch(buf, m)
+    if commonpaint:
+        cinfo = commonpaint_patch(buf, m)
     if beacon is not None:
         binfo = beacon_patch(buf, m, beacon)
     segs = [s for s in m['segs'] if s['vmsize']]
@@ -365,9 +422,12 @@ if __name__ == '__main__':
     ap.add_argument('--zeroband', action='store_true',
                     help='v39: point the 8-KB bootzone zeroing loop at the phone fb '
                          '(8-row black band = kernel reached the loop)')
+    ap.add_argument('--commonpaint', action='store_true',
+                    help='v54: beacon common_start sites (TCR/TTBR/MAIR/tlbi/ic/sctlr) '
+                         'to 0x7BE5F800')
     a = ap.parse_args()
     paint = (a.paint, a.paint_stride) if a.paint is not None else None
-    blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk, a.beacon, paint, a.traparm, a.zeroband)
+    blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk, a.beacon, paint, a.traparm, a.zeroband, a.commonpaint)
     open(a.out, 'wb').write(blob)
     for k, v in info.items():
         if k != 'segs':
