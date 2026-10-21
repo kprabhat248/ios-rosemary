@@ -36,7 +36,15 @@ BOARDS = {
         # Redmi Note 10S (secret), MT6785 Helio G95 — single 6G bank
         # 0x40000000..0x1C0000000, all carve-outs in the low 2G, so the
         # kernel runs in the high half with nothing under it (docs/02 §4).
-        compat=('xiaomi,rosemary', 'mtk,mt6785'),
+        compat=('xiaomi,rosemary', 'mtk,mt6785', 'xiaomi,sweet'),
+        # 'xiaomi,sweet' above is not board truth; it is the xnu match key.
+        # The platform expert (0016) claims the root by IONameMatch
+        # 'xiaomi,sweet' and the kernel's driver catalog cannot carry a
+        # second entry for the same IOClass: every attempt (duplicate row,
+        # array-shaped IONameMatch) boots to a silent hang right after
+        # "ATM subsystem is initialized" on every tree, sweet included
+        # (QEMU A/B, research/log.md 2026-10-21). The key is appended last
+        # so readers see rosemary as the most specific name.
         gicd=0x0c000000, gicd_size=0x40000,
         gicr=0x0c040000, gicr_size=0x200000,
         fb=0x7e605000, fb_size=0x17e8000,
