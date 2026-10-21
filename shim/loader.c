@@ -194,6 +194,47 @@ const char *loader_boot(uintptr_t dtb)
 	    : "x9", "x30", "memory");
 	ufs_mark(0x1F, stub_pa, x9_after, first_word);
 
+	/* v34 beacon-replica: is the wall the beacon's CONTENT or entry_pa's
+	 * PAGE? Each replica = the kernel's own 20 beacon words, read out of
+	 * entry_pa as data, + a `br x30` return tail, executed at the proven
+	 * stub page. A returning replica leaves x10 = ~0 (beacon's movn mark).
+	 *   A (0x20): verbatim — stores still target the phone fb 0x7BE5F800
+	 *             (a ~32 px dash should appear at row ~299 col ~512);
+	 *   B (0x21): w1/w2 re-encoded to paint at 0x1024E000 (4 GiB+ line).
+	 * Both returning while the real kernel blr still dies = the wall is
+	 * the specific page, not the code. */
+	uint32_t repl[22];
+	for (int i = 0; i < 20; i++)
+		repl[i] = ((volatile uint32_t *)entry_pa)[i];
+	repl[20] = 0xD61F03C0;	/* br x30 */
+	repl[21] = 0xD61F03C0;
+	for (int i = 0; i < 22; i++)
+		stub[i] = repl[i];
+	uint64_t x10_after = 0;
+	__asm__ volatile(
+	    "dsb sy; ic iallu; dsb sy; isb\n"
+	    "adr x30, 1f\n"
+	    "blr %1\n"
+	    "1: str x10, %0\n"
+	    : "=m"(x10_after)
+	    : "r"(stub_pa)
+	    : "x10", "x30", "memory");
+	ufs_mark(0x20, entry_pa, (uint32_t)x10_after, (uint32_t)(x10_after >> 32));
+
+	/* Replica B: repaint target at 0x1024E000 (above 4 GiB). */
+	stub[1] = 0x529C0008;	/* movz w8, #0xE000 */
+	stub[2] = 0x72A20488;	/* movk w8, #0x1024, lsl #16 */
+	x10_after = 0;
+	__asm__ volatile(
+	    "dsb sy; ic iallu; dsb sy; isb\n"
+	    "adr x30, 1f\n"
+	    "blr %1\n"
+	    "1: str x10, %0\n"
+	    : "=m"(x10_after)
+	    : "r"(stub_pa)
+	    : "x10", "x30", "memory");
+	ufs_mark(0x21, entry_pa, (uint32_t)x10_after, (uint32_t)(x10_after >> 32));
+
 	((xnu_entry_t)entry_pa)(ba_pa);
 	ufs_mark(0x1a, 0, 0, 0);
 	return "xnu returned";
