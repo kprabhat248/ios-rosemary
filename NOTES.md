@@ -1,5 +1,34 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## >>> rosemary-m1 handoff (2026-10-21) — read first <<<
+QEMU bring-up of the rosemary (Redmi Note 10S, MT6785) tree reached
+qi2-parity: full boot to the known-good `IOFindBSDRoot: md0` terminal with
+a pristine kernel — Skywalk self-tests, SWEET CPU 1/1, AppleCLCD, AMFI,
+HFS, DLIL (photos `research/photos/qemu/rosemary-ZG2-*.png`, artifact
+`research/log.md` through 2026-10-21). Facts a next agent needs:
+- Variant Y vehicles: pristine rosemary ADT + gic reg bases 0x07000000/
+  0x070a0000 (absolute; +soc algebra → qemu's real GIC) + fbcon →
+  0x9c000000/4320 for post-EARLY visibility. Harness-only; phone ADT keeps
+  real values (GICD 0x0c000000, GICR 0x0c040000, fbcon 0x7e605000/4352).
+- The rosemary claim to xnu = ADT-side: `tools/mkboard.py` appends
+  `'xiaomi,sweet'` to the root compatible (committed `f23fc82`). The
+  kernel driver catalog cannot take a second 0016 entry — every 0016
+  content change (duplicate row, array IONameMatch) silently hangs every
+  tree after `ATM subsystem is initialized`; the kernel-side fix was
+  reverted (`8315530`). A/B evidence in `research/log.md` and branch
+  `ab-name-array`.
+- Eliminated as stall suspects at this depth (QEMU, one delta per run):
+  `/cpus` 1–7, cpu0 freq values, `sweet-ufs` node, gic reg sizes, dram
+  pair, root compatible tail. All left pristine in the committed tree.
+- Next QEMU gradient: `cpus=8` (SMP/PSCI), then md0 → real root via the
+  phone payload's ramdisk. Phone-side M3 work unchanged: the pre-console
+  freeze (dies before EARLY 1; IMG_6511 loader-jump-then-freeze) needs the
+  v29 shim exception-trap image at the next fastboot window; slot-a only,
+  readback backup first (research/m1-boot1/).
+- Working kernels locally: `xnu/out-ab2/kernel.development.sweet`
+  (= 0016 pristine, verified 1362 ticks on qi2's tree) and
+  `xnu/out/kernel.development.sweet` (older artifact, same behavior).
+
 ## Agent handoff / active work (2026-10-15, latest)
 
 ### >>> UPDATE 2026-10-18 (read first, then the 10-17 handoff below) <<<
