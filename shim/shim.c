@@ -826,7 +826,7 @@ void shim_main(uint64_t dtb)
 	stage = "early";
 	con_clear(BLACK);
 	con_colorbars();
-	con_str("SHIM", "rosemary diagnostics v34 (beacon-replica)");
+	con_str("SHIM", "rosemary diagnostics v35 (kernel-page probes)");
 	pdm_cycle_begin();
 	dump_fdt(dtb);
 	pdm_row(0, 0, rsr("mpidr_el1"));

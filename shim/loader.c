@@ -194,46 +194,44 @@ const char *loader_boot(uintptr_t dtb)
 	    : "x9", "x30", "memory");
 	ufs_mark(0x1F, stub_pa, x9_after, first_word);
 
-	/* v34 beacon-replica: is the wall the beacon's CONTENT or entry_pa's
-	 * PAGE? Each replica = the kernel's own 20 beacon words, read out of
-	 * entry_pa as data, + a `br x30` return tail, executed at the proven
-	 * stub page. A returning replica leaves x10 = ~0 (beacon's movn mark).
-	 *   A (0x20): verbatim — stores still target the phone fb 0x7BE5F800
-	 *             (a ~32 px dash should appear at row ~299 col ~512);
-	 *   B (0x21): w1/w2 re-encoded to paint at 0x1024E000 (4 GiB+ line).
-	 * Both returning while the real kernel blr still dies = the wall is
-	 * the specific page, not the code. */
-	uint32_t repl[22];
-	for (int i = 0; i < 20; i++)
-		repl[i] = ((volatile uint32_t *)entry_pa)[i];
-	repl[20] = 0xD61F03C0;	/* br x30 */
-	repl[21] = 0xD61F03C0;
-	for (int i = 0; i < 22; i++)
-		stub[i] = repl[i];
-	uint64_t x10_after = 0;
+	/* v35 kernel-page probes: the ONLY thing never tested is execution
+	 * from the kernel's own region (v33/v34 executed at the stub page;
+	 * v34 also proved the beacon's words incl. all 16 fb stores run fine
+	 * there). blr_probe() pastes the 2-insn stub at a kernel page and blrs
+	 * it; the returned x9 (0x42) is recorded so a surviving mark names a
+	 * page where fetch+return works. A wedge/die shows as the next mark
+	 * never landing (plus the 0x1B trap record when it faults visibly).
+	 * The kernel is re-copied from the payload every boot, so these
+	 * scribbles are diagnostic-only and healed on the next boot. */
+	static const uint32_t probe_stub[2] = { 0xD2800849, 0xD61F03C0 };
+	uint64_t p1 = 0, p2 = 0, p3 = 0;
+	volatile uint32_t *s1 = (volatile uint32_t *)(entry_pa - 0x1000);
+	volatile uint32_t *s2 = (volatile uint32_t *)(entry_pa + 0x1000);
+	volatile uint32_t *s3 = (volatile uint32_t *)(entry_pa + 0x8000);
+	s1[0] = probe_stub[0]; s1[1] = probe_stub[1];
+	__asm__ volatile("dsb sy; ic iallu; dsb sy; isb");
 	__asm__ volatile(
-	    "dsb sy; ic iallu; dsb sy; isb\n"
 	    "adr x30, 1f\n"
 	    "blr %1\n"
-	    "1: str x10, %0\n"
-	    : "=m"(x10_after)
-	    : "r"(stub_pa)
-	    : "x10", "x30", "memory");
-	ufs_mark(0x20, entry_pa, (uint32_t)x10_after, (uint32_t)(x10_after >> 32));
-
-	/* Replica B: repaint target at 0x1024E000 (above 4 GiB). */
-	stub[1] = 0x529C0008;	/* movz w8, #0xE000 */
-	stub[2] = 0x72A20488;	/* movk w8, #0x1024, lsl #16 */
-	x10_after = 0;
+	    "1: str x9, %0\n"
+	    : "=m"(p1) : "r"(entry_pa - 0x1000) : "x9", "x30", "memory");
+	ufs_mark(0x20, entry_pa - 0x1000, p1, 0);
+	s2[0] = probe_stub[0]; s2[1] = probe_stub[1];
+	__asm__ volatile("dsb sy; ic iallu; dsb sy; isb");
 	__asm__ volatile(
-	    "dsb sy; ic iallu; dsb sy; isb\n"
 	    "adr x30, 1f\n"
 	    "blr %1\n"
-	    "1: str x10, %0\n"
-	    : "=m"(x10_after)
-	    : "r"(stub_pa)
-	    : "x10", "x30", "memory");
-	ufs_mark(0x21, entry_pa, (uint32_t)x10_after, (uint32_t)(x10_after >> 32));
+	    "1: str x9, %0\n"
+	    : "=m"(p2) : "r"(entry_pa + 0x1000) : "x9", "x30", "memory");
+	ufs_mark(0x21, entry_pa + 0x1000, p2, 0);
+	s3[0] = probe_stub[0]; s3[1] = probe_stub[1];
+	__asm__ volatile("dsb sy; ic iallu; dsb sy; isb");
+	__asm__ volatile(
+	    "adr x30, 1f\n"
+	    "blr %1\n"
+	    "1: str x9, %0\n"
+	    : "=m"(p3) : "r"(entry_pa + 0x8000) : "x9", "x30", "memory");
+	ufs_mark(0x22, entry_pa + 0x8000, p3, 0);
 
 	((xnu_entry_t)entry_pa)(ba_pa);
 	ufs_mark(0x1a, 0, 0, 0);
