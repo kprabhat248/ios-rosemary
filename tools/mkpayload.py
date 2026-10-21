@@ -228,17 +228,43 @@ def traparm_patch(buf, m):
                 was='msr VBAR_EL1,x0', now='movz x9,#0x42')
 
 
-def build(kernel_path, adt_path, cmdline, ramdisk_path=None, beacon=None, paint=None, traparm=False):
+def zero_band_patch(buf, m):
+    """v39: bisect the post-paint hang. After the SP setup, _start_first_cpu
+    zeroes an 8192-byte bootzone built from `adrp x25, ...` (sfc+0x68) with
+    `mov x1,x25; mov x0,#0; str x0,[x1],#8` x1024. v38 proved the wall is a
+    pure hang, so the only witness is a visible side effect: point x25 at
+    the phone fb (0x7BD20000) and the same stores draw an 8-row BAND across
+    the fb top — it appears iff the kernel reaches this loop. One word,
+    assert-then-rewrite; x25's later bootzone uses all land on the fb too
+    (harmless for a diag build)."""
+    entry = m['entry']
+    seg = next(s for s in m['segs'] if s['vmaddr'] <= entry < s['vmaddr'] + s['filesize'])
+    off = seg['fileoff'] + (entry - seg['vmaddr'])
+    first, = struct.unpack_from('<I', buf, off)
+    assert 0x14000000 <= first < 0x16000000, '__start is not a b'
+    sfc = entry + (first & 0x3FFFFFF) * 4
+    off_site = seg['fileoff'] + (sfc - seg['vmaddr']) + 0x68
+    want, = struct.unpack_from('<I', buf, off_site)
+    assert want == 0xF0FFE779, f'v39 zero-band site mismatch: {want:#010x} != 0xF0FFE779 (adrp x25)'
+    struct.pack_into('<I', buf, off_site, 0xD2AF7A59)		# movz x25, #0x7BD2, lsl #16
+    return dict(entry=hex(entry), sfc=hex(sfc), fileoff=hex(off_site),
+                was='adrp x25, bootzone', now='movz x25,#0x7BD2,lsl#16')
+
+
+def build(kernel_path, adt_path, cmdline, ramdisk_path=None, beacon=None, paint=None, traparm=False, zeroband=False):
     buf = bytearray(open(kernel_path, 'rb').read())
     m = parse_macho(buf)
     nfix = apply_chained_fixups(buf, m)
     binfo = None
     pinfo = None
     tinfo = None
+    zinfo = None
     if paint is not None:
         pinfo = paint_patch(buf, m, paint[0], paint[1])
     if traparm:
         tinfo = traparm_patch(buf, m)
+    if zeroband:
+        zinfo = zero_band_patch(buf, m)
     if beacon is not None:
         binfo = beacon_patch(buf, m, beacon)
     segs = [s for s in m['segs'] if s['vmsize']]
@@ -286,7 +312,7 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None, beacon=None, paint=
         struct.pack_into('<4Q', out, SEG_TABLE + 32 * i, *t)
     info = dict(cputype=hex(m['cputype']), cpusub=m['cpusub'], fixups=nfix, virt_base=hex(virt_base),
                 entry=hex(m['entry']), kernel_end=hex(kernel_end), ramdisk=ramdisk, size=len(out),
-                beacon=binfo, paint=pinfo, traparm=tinfo,
+                beacon=binfo, paint=pinfo, traparm=tinfo, zeroband=zinfo,
                 segs=[(s['name'], hex(s['vmaddr']), hex(s['vmsize'])) for s in segs])
     return bytes(out), info
 
@@ -307,9 +333,12 @@ if __name__ == '__main__':
     ap.add_argument('--traparm', action='store_true',
                     help='v38: replace _start_first_cpu\'s msr VBAR_EL1 with movz x9,#0x42 '
                          'so the shim trap stays armed through the real jump')
+    ap.add_argument('--zeroband', action='store_true',
+                    help='v39: point the 8-KB bootzone zeroing loop at the phone fb '
+                         '(8-row black band = kernel reached the loop)')
     a = ap.parse_args()
     paint = (a.paint, a.paint_stride) if a.paint is not None else None
-    blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk, a.beacon, paint, a.traparm)
+    blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk, a.beacon, paint, a.traparm, a.zeroband)
     open(a.out, 'wb').write(blob)
     for k, v in info.items():
         if k != 'segs':
