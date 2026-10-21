@@ -140,10 +140,47 @@ def adt_dram(adt_blob):
             struct.unpack('<Q', chosen.prop('dram-size'))[0])
 
 
-def build(kernel_path, adt_path, cmdline, ramdisk_path=None):
+def beacon_patch(buf, m, dash_pa):
+    """Rewrite __start's `b _start_first_cpu` into a beacon: paint a 32 px
+    white dash at physical dash_pa into the framebuffer, then re-encode the
+    same branch. Runs before xnu swaps VBAR, with the MMU and caches off
+    (the loader's convention), so PA stores land in DRAM directly and the
+    dash is visible on the phone screen the moment the kernel's first
+    instructions execute. Only x8/x10 are touched (caller-saved; the loader
+    passes live x0 and LR only). Verified against LLVM as of v30."""
+    entry = m['entry']
+    seg = next(s for s in m['segs'] if s['vmaddr'] <= entry < s['vmaddr'] + s['filesize'])
+    off = seg['fileoff'] + (entry - seg['vmaddr'])
+    first, = struct.unpack_from('<I', buf, off)
+    assert 0x14000000 <= first < 0x16000000, '__start is not a b'
+    target = entry + (first & 0x3FFFFFF) * 4
+    stub = [0x9280000A,		# movn  x10, #0
+            0x529F0008,		# movz  w8,  #0xF800
+            0x72AF7CA8,		# movk  w8,  #0x7BE5, lsl #16   -- baked; see below
+            ] + [0xF800850A] * 16	# str x10, [x8], #8
+    # Re-encode the movk pair for a caller-supplied dash_pa (bits 47..16).
+    lo = dash_pa & 0xFFFF
+    hi = (dash_pa >> 16) & 0xFFFF
+    stub[1] = 0x52800008 | (lo << 5)
+    stub[2] = 0x72A00008 | (hi << 5)
+    # Tail branch to the original target from the stub's end.
+    here = entry + len(stub) * 4
+    stub.append(0x14000000 | ((target - here) >> 2 & 0x3FFFFFF))
+    nop, = struct.unpack_from('<I', buf, off + 4 * (len(stub) + 1))
+    assert nop == 0xD503201F, f'__start padding is not nop cave (at +{len(stub)+1})'
+    for i, word in enumerate(stub):
+        struct.pack_into('<I', buf, off + 4 * i, word)
+    return dict(entry=hex(entry), target=hex(target), dash_pa=hex(dash_pa),
+                words=len(stub), fileoff=hex(off))
+
+
+def build(kernel_path, adt_path, cmdline, ramdisk_path=None, beacon=None):
     buf = bytearray(open(kernel_path, 'rb').read())
     m = parse_macho(buf)
     nfix = apply_chained_fixups(buf, m)
+    binfo = None
+    if beacon is not None:
+        binfo = beacon_patch(buf, m, beacon)
     segs = [s for s in m['segs'] if s['vmsize']]
     text = m['segs'][0]
     assert text['name'] == '__TEXT' and text['fileoff'] == 0
@@ -189,6 +226,7 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None):
         struct.pack_into('<4Q', out, SEG_TABLE + 32 * i, *t)
     info = dict(cputype=hex(m['cputype']), cpusub=m['cpusub'], fixups=nfix, virt_base=hex(virt_base),
                 entry=hex(m['entry']), kernel_end=hex(kernel_end), ramdisk=ramdisk, size=len(out),
+                beacon=binfo,
                 segs=[(s['name'], hex(s['vmaddr']), hex(s['vmsize'])) for s in segs])
     return bytes(out), info
 
@@ -198,11 +236,16 @@ if __name__ == '__main__':
     ap.add_argument('kernel'); ap.add_argument('adt'); ap.add_argument('out')
     ap.add_argument('--cmdline', default='debug=0xc serial=3 cpus=1 keepsyms=1')
     ap.add_argument('--ramdisk', help='root image for md0 (boot with rd=md0)')
+    ap.add_argument('--beacon', type=lambda x: int(x, 0), default=None,
+                    help='paint a white dash at this framebuffer physical address '
+                         "from xnu's first instructions (the rosemary v30 probe)")
     a = ap.parse_args()
-    blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk)
+    blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk, a.beacon)
     open(a.out, 'wb').write(blob)
     for k, v in info.items():
         if k != 'segs':
             print(f'{k}: {v}')
+    if info.get('beacon'):
+        print('beacon:', info['beacon'])
     for s in info['segs']:
         print('  ', *s)
