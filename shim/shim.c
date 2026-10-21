@@ -651,6 +651,7 @@ static void mali_probe(void)
  * No more interrupts: kick, busy-wait on cntpct, repeat. The verdict
  * arrives inside the first minute, so the ~18-min thermal budget that
  * motivated the WFI no longer applies. */
+static uint64_t ldr_latch;	/* v45: loader return code once known */
 static void heartbeat(void)
 {
 	for (uint32_t n = 0;; n++) {
@@ -663,7 +664,12 @@ static void heartbeat(void)
 		con_line(41, "TOP", "rgu=", *(volatile uint32_t *)0x10007000UL,
 			 "nr2=", *(volatile uint32_t *)0x10007020UL);
 		con_line(42, "SEC", "cnt=", n, "fc=", ufs_failcode());
-		con_big_hex(*(volatile uint32_t *)0x10006024UL, 8, GREEN, BLACK);
+		if (ldr_latch) {
+			/* the code IS the verdict: keep it in the big band */
+			con_big_hex((uint32_t)ldr_latch, 2, RED, BLACK);
+		} else {
+			con_big_hex(*(volatile uint32_t *)0x10006024UL, 8, GREEN, BLACK);
+		}
 		uint32_t c = (n & 1) ? RED : GREEN;
 		for (int y = 0; y < 32; y++) {
 			volatile uint32_t *l = con_fb + (con_h - 40 + y) * (con_stride / 4) + 40;
@@ -826,7 +832,7 @@ void shim_main(uint64_t dtb)
 	stage = "early";
 	con_clear(BLACK);
 	con_colorbars();
-	con_str("SHIM", "rosemary diagnostics v44 (ldr-disamb)");
+	con_str("SHIM", "rosemary diagnostics v45 (ldr-sticky)");
 	pdm_cycle_begin();
 	dump_fdt(dtb);
 	pdm_row(0, 0, rsr("mpidr_el1"));
@@ -896,6 +902,9 @@ void shim_main(uint64_t dtb)
 				code = codes[i].code;
 		}
 		ufs_mark(0x25, code ? code : 0xFF, 0, 0);
+		ufs_sticky(0x25);	/* v45: the return code must survive the
+					 * heartbeat's every-60-s re-marks */
+		ldr_latch = code ? code : 0xFF;
 		con_str("LOADER", why);
 		con_line(10, "LDRRC", "code=", (uint32_t)code, "why=", 0);
 	}

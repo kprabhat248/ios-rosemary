@@ -257,6 +257,8 @@ static uint32_t probe_bb;	/* bit i: variant i+1 write+readback verified */
 static int mark_win;		/* winning variant 1..3, 0 = none */
 static int win_ct1, win_fua;	/* the winning variant's encoding */
 static int mark_ok;		/* last ufs_mark() write verified by readback */
+static uint64_t sticky_stage;	/* nonzero: only this stage may overwrite */
+void ufs_sticky(uint64_t stage_no) { sticky_stage = stage_no; }
 
 static inline uint32_t rd32(uintptr_t a) { return *(volatile uint32_t *)a; }
 static inline uint64_t pack32(uintptr_t a, uintptr_t b)
@@ -340,6 +342,8 @@ int ufs_failcode(void)
 int ufs_mark(uint64_t stage_no, uint64_t a, uint64_t b, uint64_t c)
 {
 	if (!mark_win)
+		return 0;
+	if (sticky_stage && stage_no != sticky_stage)
 		return 0;
 	zero(data, BLOCK);
 	uint64_t *f = (uint64_t *)data;
