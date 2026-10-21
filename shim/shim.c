@@ -142,6 +142,10 @@ void exc_handler(uint64_t slot, uint64_t *regs)
 		irq_handler();
 		return;
 	}
+	/* v29: persist the trap BEFORE painting anything (the console may be
+	 * exactly what died). The next boot's MPREV then carries PC/ESR/FAR
+	 * even when nothing showed on screen: a=ELR, b=ESR, c=FAR. */
+	ufs_mark(0x1B, rsr("elr_el1"), rsr("esr_el1"), rsr("far_el1"));
 	con_clear(BLUE);
 	/* if/else rather than a switch: clang folds a switch over string
 	 * constants into a .rodata pointer table (ABS64) unless
@@ -165,6 +169,9 @@ void exc_handler(uint64_t slot, uint64_t *regs)
 	con_hex("X0", regs[0]);
 	con_hex("X1", regs[1]);
 	con_hex("X30", regs[29]);	/* stashed lr is just above the frame */
+	/* v29: the PC in giant digits — camera-legible when the phone wears
+	 * the fb on the composite (rows 40.. are the heartbeat band). */
+	con_big_hex(rsr("elr_el1"), 8, WHITE, BLACK);
 	reset(40);
 }
 
@@ -819,7 +826,7 @@ void shim_main(uint64_t dtb)
 	stage = "early";
 	con_clear(BLACK);
 	con_colorbars();
-	con_str("SHIM", "rosemary M1 diagnostics");
+	con_str("SHIM", "rosemary diagnostics v29 (trap+marks)");
 	pdm_cycle_begin();
 	dump_fdt(dtb);
 	pdm_row(0, 0, rsr("mpidr_el1"));

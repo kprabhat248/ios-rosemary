@@ -644,12 +644,22 @@ void test_ufs(void)
 		 * A ROSEM1D8-here names the stage the last boot reached on
 		 * disk — proof the channel survives real power cycles. */
 		static const uint64_t mag = 0x524f53454d314438ULL;	/* ROSEM1D8 */
+		uint64_t m_stg = 0, m_a = 0, m_b = 0;
 		for (uint32_t i = 0; i < 3; i++) {
 			zero(data, BLOCK);
 			uint32_t rrc = read_blocks(marker_base + i, 1, data);
 			uint64_t *f = (uint64_t *)data;
 			uint32_t stg = (!rrc && f[0] == mag) ? (uint32_t)f[1] : 0xee;
 			con_hex2("MPREV", "v=", i + 1, "stg=", stg);
+			if (stg != 0xee) {
+				m_stg = f[1];
+				m_a = f[2];	/* newest surviving record's payload */
+				m_b = f[3];
+			}
+		}
+		if (m_stg) {	/* v29: a 0x1B record = the v29 trap's ELR/ESR */
+			con_hex("MPREV a", m_a);	/* newest record's ELR/PC */
+			con_hex("MPREV b", m_b);	/* newest record's ESR */
 		}
 		probe_writes();	/* find a write encoding that actually lands */
 		ufs_mark(20, hcs, ufs_rd(REG_VER), nent);	/* stage 20 */
