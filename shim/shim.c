@@ -826,7 +826,7 @@ void shim_main(uint64_t dtb)
 	stage = "early";
 	con_clear(BLACK);
 	con_colorbars();
-	con_str("SHIM", "rosemary diagnostics v29 (trap+marks)");
+	con_str("SHIM", "rosemary diagnostics v31 (cache-ops split)");
 	pdm_cycle_begin();
 	dump_fdt(dtb);
 	pdm_row(0, 0, rsr("mpidr_el1"));

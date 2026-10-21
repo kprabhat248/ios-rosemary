@@ -148,8 +148,20 @@ const char *loader_boot(uintptr_t dtb)
 	con_str("XNU", "jumping (fbcon clears screen)");
 
 	ufs_mark(0x19, entry_pa, (uint32_t)con_fb, 0);
-	/* Everything was written with the MMU and caches off; drop any stale I-cache lines too. */
-	__asm__ volatile("dsb sy; ic iallu; dsb sy; isb" ::: "memory");
+	/* v31 probes, in the order they run:
+	 *   dash "A" (right gutter, y=300) = we reached this point at all;
+	 *   stage 0x1C = dsb sy + ic iallu completed;
+	 *   stage 0x1D = the second dsb sy + isb completed;
+	 *   dash "B" (right gutter, y=360) = about to blr into xnu;
+	 *   the v30 kernel beacon (white dash, y=420) = xnu's first instructions ran.
+	 * A silent freeze narrows by which of these is the newest surviving one. */
+	con_dash(900, 300, 32, 6, WHITE);
+	__asm__ volatile("dsb sy; ic iallu" ::: "memory");
+	ufs_mark(0x1C, entry_pa, (uint32_t)con_fb, 0);
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+	ufs_mark(0x1D, entry_pa, ba_pa, 0);
+	con_dash(900, 360, 32, 6, WHITE);
+
 	((xnu_entry_t)entry_pa)(ba_pa);
 	ufs_mark(0x1a, 0, 0, 0);
 	return "xnu returned";

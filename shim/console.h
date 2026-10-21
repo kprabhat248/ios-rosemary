@@ -26,6 +26,8 @@ void con_hex(const char *label, uint64_t v);
 void con_hex2(const char *label, const char *a, uint32_t va, const char *b, uint32_t vb);
 /* big bottom-band digits: brush v as nd hex glyphs; cleared with bg first */
 void con_big_hex(uint64_t v, int nd, uint32_t fg, uint32_t bg);
+/* v31 probe dash: literal rectangle at pixel precision, text grid untouched */
+void con_dash(unsigned x, unsigned y, unsigned w, unsigned h, uint32_t c);
 /* one status line moved to row row_no and painted there */
 void con_line(int row_no, const char *label, const char *a, uint32_t va,
 	      const char *b, uint32_t vb);

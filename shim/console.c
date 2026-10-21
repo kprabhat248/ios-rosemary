@@ -206,6 +206,12 @@ void con_line(int row_no, const char *label, const char *a, uint32_t va,
 	row = row_no;
 }
 
+/* v31 probe dash: literal rectangle at pixel precision, text grid untouched */
+void con_dash(unsigned x, unsigned y, unsigned w, unsigned h, uint32_t c)
+{
+	rect_fill(x, y + 1, w, h, c);
+}
+
 void con_set_row(int r)
 {
 	row = r;
