@@ -109,8 +109,17 @@ const char *loader_boot(uintptr_t dtb)
 	 * bootzone_pa = ((sfc_pa+0x68)&~0xFFF) + (imm21 from the adrp word)<<12,
 	 * with the adrp word read back from the payload and asserted. */
 	uintptr_t sfc_va_ = p->entry_va + 0x1C64;
-	const struct payload_seg *s0 = &p->segs[0];
+	/* v46: the site's segment is the one that CONTAINS it, not segs[0] —
+	 * using segs[0] produced a bogus file offset on device (v45 verdict:
+	 * code 5) while the same math against the containing segment matched
+	 * the file on the host. */
+	const struct payload_seg *s0 = p->segs;
+	for (uint32_t i = 0; i < p->nsegs; i++)
+		if (p->segs[i].vmaddr <= sfc_va_ + 0x68 &&
+		    sfc_va_ + 0x68 < p->segs[i].vmaddr + p->segs[i].vmsize)
+			s0 = &p->segs[i];
 	uint64_t ploff = s0->file_off + (sfc_va_ + 0x68 - s0->vmaddr);
+	uint64_t plo_hi = (uint64_t)ploff >> 32;
 	uint32_t adrp_w = 0;
 	{
 		volatile const uint32_t *pw = (volatile const uint32_t *)(rd_start + ploff);
@@ -130,6 +139,7 @@ const char *loader_boot(uintptr_t dtb)
 	uint64_t ck = 0;
 	for (uint64_t i = 0; i < 32 * 1024; i += 8)
 		ck += *(volatile const uint64_t *)(bootzone_pa + i);
+	con_hex2("PTLOC ", "off=", (uint32_t)ploff, "hi=", (uint32_t)(ploff >> 32));
 	con_hex2("PTBACK", "ba=", (uint32_t)bootzone_pa, "hi=",
 		 (uint32_t)(bootzone_pa >> 32));
 	con_hex2("PTCK  ", "lo=", (uint32_t)ck, "hi=", (uint32_t)(ck >> 32));
