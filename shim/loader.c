@@ -194,44 +194,49 @@ const char *loader_boot(uintptr_t dtb)
 	    : "x9", "x30", "memory");
 	ufs_mark(0x1F, stub_pa, x9_after, first_word);
 
-	/* v35 kernel-page probes: the ONLY thing never tested is execution
-	 * from the kernel's own region (v33/v34 executed at the stub page;
-	 * v34 also proved the beacon's words incl. all 16 fb stores run fine
-	 * there). blr_probe() pastes the 2-insn stub at a kernel page and blrs
-	 * it; the returned x9 (0x42) is recorded so a surviving mark names a
-	 * page where fetch+return works. A wedge/die shows as the next mark
-	 * never landing (plus the 0x1B trap record when it faults visibly).
-	 * The kernel is re-copied from the payload every boot, so these
-	 * scribbles are diagnostic-only and healed on the next boot. */
-	static const uint32_t probe_stub[2] = { 0xD2800849, 0xD61F03C0 };
-	uint64_t p1 = 0, p2 = 0, p3 = 0;
-	volatile uint32_t *s1 = (volatile uint32_t *)(entry_pa - 0x1000);
-	volatile uint32_t *s2 = (volatile uint32_t *)(entry_pa + 0x1000);
-	volatile uint32_t *s3 = (volatile uint32_t *)(entry_pa + 0x8000);
-	s1[0] = probe_stub[0]; s1[1] = probe_stub[1];
+	/* v36: the two untested exact targets.
+	 * v35 proved fetch+return works at kernel-region pages -0x1000,
+	 * +0x1000, +0x8000 — but never AT entry_pa itself, and never at the
+	 * beacon's B target _start_first_cpu (entry+0x1C64), which is where
+	 * the real path goes. So: paste the stub AT entry_pa (0x23), paste it
+	 * AT _start_first_cpu (0x24), restore the exact original words for
+	 * both sites, then the real blr as always last. */
+	uint32_t entry_words[20];
+	for (int i = 0; i < 20; i++)
+		entry_words[i] = ((volatile uint32_t *)entry_pa)[i];
+	uintptr_t sfc_pa = entry_pa + 0x1C64;	/* the beacon's B target */
+	uint32_t sfc_words[2] = {
+	    ((volatile uint32_t *)sfc_pa)[0],
+	    ((volatile uint32_t *)sfc_pa)[1] };
+
+	volatile uint32_t *e = (volatile uint32_t *)entry_pa;
+	e[0] = 0xD2800849;	/* movz x9, #0x42 */
+	e[1] = 0xD61F03C0;	/* br x30 */
 	__asm__ volatile("dsb sy; ic iallu; dsb sy; isb");
+	uint64_t e9 = 0;
 	__asm__ volatile(
 	    "adr x30, 1f\n"
 	    "blr %1\n"
 	    "1: str x9, %0\n"
-	    : "=m"(p1) : "r"(entry_pa - 0x1000) : "x9", "x30", "memory");
-	ufs_mark(0x20, entry_pa - 0x1000, p1, 0);
-	s2[0] = probe_stub[0]; s2[1] = probe_stub[1];
+	    : "=m"(e9) : "r"(entry_pa) : "x9", "x30", "memory");
+	ufs_mark(0x23, entry_pa, e9, 0);
+
+	volatile uint32_t *s = (volatile uint32_t *)sfc_pa;
+	s[0] = 0xD2800849; s[1] = 0xD61F03C0;
 	__asm__ volatile("dsb sy; ic iallu; dsb sy; isb");
+	uint64_t s9 = 0;
 	__asm__ volatile(
 	    "adr x30, 1f\n"
 	    "blr %1\n"
 	    "1: str x9, %0\n"
-	    : "=m"(p2) : "r"(entry_pa + 0x1000) : "x9", "x30", "memory");
-	ufs_mark(0x21, entry_pa + 0x1000, p2, 0);
-	s3[0] = probe_stub[0]; s3[1] = probe_stub[1];
+	    : "=m"(s9) : "r"(sfc_pa) : "x9", "x30", "memory");
+	ufs_mark(0x24, sfc_pa, s9, 0);
+
+	/* restore the kernel's exact bytes at both sites, then the real jump */
+	for (int i = 0; i < 20; i++)
+		e[i] = entry_words[i];
+	s[0] = sfc_words[0]; s[1] = sfc_words[1];
 	__asm__ volatile("dsb sy; ic iallu; dsb sy; isb");
-	__asm__ volatile(
-	    "adr x30, 1f\n"
-	    "blr %1\n"
-	    "1: str x9, %0\n"
-	    : "=m"(p3) : "r"(entry_pa + 0x8000) : "x9", "x30", "memory");
-	ufs_mark(0x22, entry_pa + 0x8000, p3, 0);
 
 	((xnu_entry_t)entry_pa)(ba_pa);
 	ufs_mark(0x1a, 0, 0, 0);
