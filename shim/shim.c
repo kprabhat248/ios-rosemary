@@ -826,7 +826,7 @@ void shim_main(uint64_t dtb)
 	stage = "early";
 	con_clear(BLACK);
 	con_colorbars();
-	con_str("SHIM", "rosemary diagnostics v43 (pt-readback)");
+	con_str("SHIM", "rosemary diagnostics v44 (ldr-disamb)");
 	pdm_cycle_begin();
 	dump_fdt(dtb);
 	pdm_row(0, 0, rsr("mpidr_el1"));
@@ -875,7 +875,30 @@ void shim_main(uint64_t dtb)
 	con_skip();
 
 	stage = "loader";
-	con_str("LOADER", loader_boot(dtb));
+	{
+		const char *why = loader_boot(dtb);
+		/* v44: the return string disambiguates "loader bailed early"
+		 * from "the kernel genuinely returned": every exit gets its
+		 * own record: 0x1A = xnu returned, 0x26+code = a bail. */
+		static const struct { const char *s; uint64_t code; } codes[] = {
+		    { "no initrd in /chosen", 1 },
+		    { "no SWEETXNU payload", 2 },
+		    { "bad payload header", 3 },
+		    { "ramdisk overlaps kernel memory", 4 },
+		    { "PT readback: adrp x25 site mismatch", 5 },
+		    { "xnu returned", 9 },
+		};
+		uint64_t code = 0;
+		for (unsigned i = 0; i < sizeof(codes) / sizeof(codes[0]); i++) {
+			const char *p = codes[i].s, *q = why;
+			while (*p && *p == *q) { p++; q++; }
+			if (!*p && !*q)
+				code = codes[i].code;
+		}
+		ufs_mark(0x25, code ? code : 0xFF, 0, 0);
+		con_str("LOADER", why);
+		con_line(10, "LDRRC", "code=", (uint32_t)code, "why=", 0);
+	}
 	ufs_mark(30, irq_count, 0, 0);
 	wdt_kick();
 	con_skip();
