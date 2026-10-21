@@ -204,14 +204,41 @@ def paint_patch(buf, m, fb, stride):
                 fb=hex(fb), stride=stride)
 
 
-def build(kernel_path, adt_path, cmdline, ramdisk_path=None, beacon=None, paint=None):
+def traparm_patch(buf, m):
+    """v38: keep the shim's trap handler alive through the real jump.
+    _start_first_cpu's first post-paint block installs the kernel's own
+    VBAR_EL1 (sfc+0x58, msr VBAR_EL1,x0). From that instant every later
+    fault goes to the kernel's (still-unmapped, MMU-off) vector table and
+    wedges silently — which is exactly the v30-v37 death shape. Replacing
+    the msr with `movz x9,#0x42` (no restore) leaves the shim's VBAR armed
+    for the whole real path: any later fault is now recorded as stage 0x1B
+    with the exact ELR/ESR/FAR — the wall's PC names itself. x9 is
+    caller-saved and doubles as the stamp."""
+    entry = m['entry']
+    seg = next(s for s in m['segs'] if s['vmaddr'] <= entry < s['vmaddr'] + s['filesize'])
+    off = seg['fileoff'] + (entry - seg['vmaddr'])
+    first, = struct.unpack_from('<I', buf, off)
+    assert 0x14000000 <= first < 0x16000000, '__start is not a b'
+    sfc = entry + (first & 0x3FFFFFF) * 4
+    off_site = seg['fileoff'] + (sfc - seg['vmaddr']) + 0x58
+    want, = struct.unpack_from('<I', buf, off_site)
+    assert want == 0xD518C000, f'v38 traparm site mismatch: {want:#010x} != 0xD518C000 (msr VBAR_EL1,x0)'
+    struct.pack_into('<I', buf, off_site, 0xD2800849)		# movz x9, #0x42
+    return dict(entry=hex(entry), sfc=hex(sfc), fileoff=hex(off_site),
+                was='msr VBAR_EL1,x0', now='movz x9,#0x42')
+
+
+def build(kernel_path, adt_path, cmdline, ramdisk_path=None, beacon=None, paint=None, traparm=False):
     buf = bytearray(open(kernel_path, 'rb').read())
     m = parse_macho(buf)
     nfix = apply_chained_fixups(buf, m)
     binfo = None
     pinfo = None
+    tinfo = None
     if paint is not None:
         pinfo = paint_patch(buf, m, paint[0], paint[1])
+    if traparm:
+        tinfo = traparm_patch(buf, m)
     if beacon is not None:
         binfo = beacon_patch(buf, m, beacon)
     segs = [s for s in m['segs'] if s['vmsize']]
@@ -259,7 +286,7 @@ def build(kernel_path, adt_path, cmdline, ramdisk_path=None, beacon=None, paint=
         struct.pack_into('<4Q', out, SEG_TABLE + 32 * i, *t)
     info = dict(cputype=hex(m['cputype']), cpusub=m['cpusub'], fixups=nfix, virt_base=hex(virt_base),
                 entry=hex(m['entry']), kernel_end=hex(kernel_end), ramdisk=ramdisk, size=len(out),
-                beacon=binfo, paint=pinfo,
+                beacon=binfo, paint=pinfo, traparm=tinfo,
                 segs=[(s['name'], hex(s['vmaddr']), hex(s['vmsize'])) for s in segs])
     return bytes(out), info
 
@@ -277,9 +304,12 @@ if __name__ == '__main__':
                          'to framebuffer FB (use with --paint-stride)')
     ap.add_argument('--paint-stride', type=lambda x: int(x, 0), default=4352,
                     help='row stride in bytes for --paint (rosemary: 4352)')
+    ap.add_argument('--traparm', action='store_true',
+                    help='v38: replace _start_first_cpu\'s msr VBAR_EL1 with movz x9,#0x42 '
+                         'so the shim trap stays armed through the real jump')
     a = ap.parse_args()
     paint = (a.paint, a.paint_stride) if a.paint is not None else None
-    blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk, a.beacon, paint)
+    blob, info = build(a.kernel, a.adt, a.cmdline, a.ramdisk, a.beacon, paint, a.traparm)
     open(a.out, 'wb').write(blob)
     for k, v in info.items():
         if k != 'segs':
