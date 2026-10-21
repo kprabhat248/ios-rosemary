@@ -172,6 +172,28 @@ const char *loader_boot(uintptr_t dtb)
 	ufs_mark(0x1E, entry_pa, first_word, 0);
 	__asm__ volatile("dsb sy; isb" ::: "memory");
 
+	/* v33 fetch-stub: prove the region itself is executable. A 2-insn stub
+	 * (movz x9,#0x42; br x30) lands in a free page above boot_args — same
+	 * 4 GiB window, different page from the kernel text — and blrs to it
+	 * with x30 pinned to a continuation that records stage 0x1F with x9.
+	 * 0x1F with x9=0x42 = fetch+return works here, so the kernel's own
+	 * page (entry_pa) is the specific problem. Silence again = every
+	 * fetch from the >=4 GiB window dies (EMI-MPU/fabric story). */
+	uintptr_t stub_pa = top + PAGE_16K;
+	volatile uint32_t *stub = (volatile uint32_t *)stub_pa;
+	stub[0] = 0xD2800849;	/* movz x9, #0x42 */
+	stub[1] = 0xD61F03C0;	/* br x30 — return to the shim */
+	uint64_t x9_after = 0;
+	__asm__ volatile(
+	    "dsb sy; ic iallu; dsb sy; isb\n"
+	    "adr x30, 1f\n"
+	    "blr %1\n"
+	    "1: str x9, %0\n"
+	    : "=m"(x9_after)
+	    : "r"(stub_pa)
+	    : "x9", "x30", "memory");
+	ufs_mark(0x1F, stub_pa, x9_after, first_word);
+
 	((xnu_entry_t)entry_pa)(ba_pa);
 	ufs_mark(0x1a, 0, 0, 0);
 	return "xnu returned";
