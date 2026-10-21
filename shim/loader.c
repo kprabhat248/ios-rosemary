@@ -139,11 +139,14 @@ const char *loader_boot(uintptr_t dtb)
 	uint64_t ck = 0;
 	for (uint64_t i = 0; i < 32 * 1024; i += 8)
 		ck += *(volatile const uint64_t *)(bootzone_pa + i);
-	con_hex2("PTLOC ", "off=", (uint32_t)ploff, "hi=", (uint32_t)(ploff >> 32));
-	con_hex2("PTBACK", "ba=", (uint32_t)bootzone_pa, "hi=",
-		 (uint32_t)(bootzone_pa >> 32));
-	con_hex2("PTCK  ", "lo=", (uint32_t)ck, "hi=", (uint32_t)(ck >> 32));
+	con_line(3, "PTLOC", "off=", (uint32_t)ploff, "hi=", (uint32_t)(ploff >> 32));
+	con_line(4, "PTBA ", "lo=", (uint32_t)bootzone_pa,
+		 "hi=", (uint32_t)(bootzone_pa >> 32));
+	con_line(5, "PTCKL", "sum=", (uint32_t)ck, 0, 0);
+	con_line(6, "PTCKH", "sum=", (uint32_t)(ck >> 32), 0, 0);
 	ufs_mark(0x30, bootzone_pa, (uint32_t)ck, (uint32_t)(ck >> 32));
+	ufs_sticky(0x30);	/* v47: the 0x24 pre-jump mark and everything
+				 * after may not overwrite the checksum */
 
 	for (uint32_t i = 0; i < p->nsegs; i++) {
 		const struct payload_seg *s = &p->segs[i];
