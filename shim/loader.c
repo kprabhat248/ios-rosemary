@@ -147,6 +147,26 @@ const char *loader_boot(uintptr_t dtb)
 	ufs_mark(0x30, bootzone_pa, (uint32_t)ck, (uint32_t)(ck >> 32));
 	ufs_sticky(0x30);	/* v47: the 0x24 pre-jump mark and everything
 				 * after may not overwrite the checksum */
+	/* v48: the first words of the zone decide PTE-shape vs residue.
+	 * QEMU reference (payload-qemu-ref, booted past the wall):
+	 *   w0 = 0000000101184003   (table desc -> L3 at bootzone+0x8000)
+	 *   w1..w7, L2 area, = 0; the L3 entries live at +0x8000.. */
+	volatile const uint64_t *zw = (volatile const uint64_t *)bootzone_pa;
+	for (int i = 0; i < 8; i++) {
+		char tag[6];
+		tag[0] = 'P'; tag[1] = 'T'; tag[2] = 'W';
+		tag[3] = (char)('0' + i); tag[4] = ' '; tag[5] = 0;
+		con_line(7 + i, tag, "lo=", (uint32_t)zw[i],
+			 "hi=", (uint32_t)(zw[i] >> 32));
+	}
+	volatile const uint64_t *zl = (volatile const uint64_t *)(bootzone_pa + 0x8000);
+	for (int i = 0; i < 4; i++) {
+		char tag[6];
+		tag[0] = 'P'; tag[1] = 'T'; tag[2] = 'Z';
+		tag[3] = (char)('0' + i); tag[4] = ' '; tag[5] = 0;
+		con_line(15 + i, tag, "lo=", (uint32_t)zl[i],
+			 "hi=", (uint32_t)(zl[i] >> 32));
+	}
 
 	for (uint32_t i = 0; i < p->nsegs; i++) {
 		const struct payload_seg *s = &p->segs[i];
