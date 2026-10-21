@@ -147,23 +147,28 @@ const char *loader_boot(uintptr_t dtb)
 	ufs_mark(0x30, bootzone_pa, (uint32_t)ck, (uint32_t)(ck >> 32));
 	ufs_sticky(0x30);	/* v47: the 0x24 pre-jump mark and everything
 				 * after may not overwrite the checksum */
-	/* v49: PTW0-3 moved to rows 10-13 -- the loader's own BA pins
-	 * (rows 6-9, printed after this block) clobbered rows 7-9 in v48. */
+	/* v50: the loader's auto ARGS print eats row 10 (PTW0 lost in v49),
+	 * the BA pins own 6-9. Safe band = rows 11-17. PTW1-3/PTZ0-3 were
+	 * zeros in every warm cycle -- replaced by a nonzero-word scan:
+	 * first words of the zone that are not zero, offset+value paired. */
 	volatile const uint64_t *zw = (volatile const uint64_t *)bootzone_pa;
-	for (int i = 0; i < 4; i++) {
-		char tag[6];
-		tag[0] = 'P'; tag[1] = 'T'; tag[2] = 'W';
-		tag[3] = (char)('0' + i); tag[4] = ' '; tag[5] = 0;
-		con_line(10 + i, tag, "lo=", (uint32_t)zw[i],
-			 "hi=", (uint32_t)(zw[i] >> 32));
-	}
-	volatile const uint64_t *zl = (volatile const uint64_t *)(bootzone_pa + 0x8000);
-	for (int i = 0; i < 4; i++) {
-		char tag[6];
-		tag[0] = 'P'; tag[1] = 'T'; tag[2] = 'Z';
-		tag[3] = (char)('0' + i); tag[4] = ' '; tag[5] = 0;
-		con_line(15 + i, tag, "lo=", (uint32_t)zl[i],
-			 "hi=", (uint32_t)(zl[i] >> 32));
+	con_line(11, "PTW0 ", "lo=", (uint32_t)zw[0],
+		 "hi=", (uint32_t)(zw[0] >> 32));
+	static const char hx[] = "0123456789ABCDEF";
+	int nz = 0;
+	for (uint32_t o = 0; o < 4096 && nz < 6; o++) {
+		if (!zw[o])
+			continue;
+		char tag[10];
+		uint32_t bytes = o * 8;
+		tag[0] = 'N'; tag[1] = 'Z'; tag[2] = (char)('0' + nz);
+		tag[3] = ' '; tag[4] = 'z';
+		tag[5] = hx[(bytes >> 12) & 0xF]; tag[6] = hx[(bytes >> 8) & 0xF];
+		tag[7] = hx[(bytes >> 4) & 0xF]; tag[8] = hx[bytes & 0xF];
+		tag[9] = 0;
+		con_line(12 + nz, tag, "lo=", (uint32_t)zw[o],
+			 "hi=", (uint32_t)(zw[o] >> 32));
+		nz++;
 	}
 
 	for (uint32_t i = 0; i < p->nsegs; i++) {
