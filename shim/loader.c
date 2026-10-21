@@ -147,29 +147,36 @@ const char *loader_boot(uintptr_t dtb)
 	ufs_mark(0x30, bootzone_pa, (uint32_t)ck, (uint32_t)(ck >> 32));
 	ufs_sticky(0x30);	/* v47: the 0x24 pre-jump mark and everything
 				 * after may not overwrite the checksum */
-	/* v50: the loader's auto ARGS print eats row 10 (PTW0 lost in v49),
-	 * the BA pins own 6-9. Safe band = rows 11-17. PTW1-3/PTZ0-3 were
-	 * zeros in every warm cycle -- replaced by a nonzero-word scan:
-	 * first words of the zone that are not zero, offset+value paired. */
-	volatile const uint64_t *zw = (volatile const uint64_t *)bootzone_pa;
-	con_line(11, "PTW0 ", "lo=", (uint32_t)zw[0],
-		 "hi=", (uint32_t)(zw[0] >> 32));
+	/* v51: PTW0 = 0101184003 confirmed on warm cycles (v50 c2/c3) --
+	 * the first L2E store lands. Rows 11-17 now probe the L3: the
+	 * second L2 desc (QEMU: 0101188003 at +0x7f00) and the nonzero
+	 * scan of the L3 window (QEMU's block PTEs 0100000601 land
+	 * from +0x8270/+0x8400 on). L3 all zero = the wall is before
+	 * the L3 fill loop; L3 PTEs present = it is after. */
+	volatile const uint64_t *zt =
+		(volatile const uint64_t *)(bootzone_pa + 0x7f00);
+	con_line(11, "PT2  ", "lo=", (uint32_t)zt[0],
+		 "hi=", (uint32_t)(zt[0] >> 32));
 	static const char hx[] = "0123456789ABCDEF";
+	volatile const uint64_t *zh =
+		(volatile const uint64_t *)(bootzone_pa + 0x8000);
 	int nz = 0;
 	for (uint32_t o = 0; o < 4096 && nz < 6; o++) {
-		if (!zw[o])
+		if (!zh[o])
 			continue;
 		char tag[10];
-		uint32_t bytes = o * 8;
+		uint32_t bytes = 0x8000 + o * 8;
 		tag[0] = 'N'; tag[1] = 'Z'; tag[2] = (char)('0' + nz);
 		tag[3] = ' '; tag[4] = 'z';
 		tag[5] = hx[(bytes >> 12) & 0xF]; tag[6] = hx[(bytes >> 8) & 0xF];
 		tag[7] = hx[(bytes >> 4) & 0xF]; tag[8] = hx[bytes & 0xF];
 		tag[9] = 0;
-		con_line(12 + nz, tag, "lo=", (uint32_t)zw[o],
-			 "hi=", (uint32_t)(zw[o] >> 32));
+		con_line(12 + nz, tag, "lo=", (uint32_t)zh[o],
+			 "hi=", (uint32_t)(zh[o] >> 32));
 		nz++;
 	}
+	if (!nz)
+		con_line(12, "L3NIL", "sum=", 0u, 0u, 0u);
 
 	for (uint32_t i = 0; i < p->nsegs; i++) {
 		const struct payload_seg *s = &p->segs[i];
