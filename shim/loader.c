@@ -162,6 +162,16 @@ const char *loader_boot(uintptr_t dtb)
 	ufs_mark(0x1D, entry_pa, ba_pa, 0);
 	con_dash(900, 360, 32, 6, WHITE);
 
+	/* v32 fetch-probe: read the kernel's first word as data. If stage 0x1E
+	 * survives with a plausible word, entry_pa was readable to the very
+	 * jump and the silent wedge is specific to the instruction fetch. A
+	 * freeze before 0x1E means even a data read of the first word died
+	 * after the ic iallu — a different, much wider story. */
+	uint32_t first_word;
+	__asm__ volatile("ldr %w0, [%1]" : "=r"(first_word) : "r"(entry_pa));
+	ufs_mark(0x1E, entry_pa, first_word, 0);
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+
 	((xnu_entry_t)entry_pa)(ba_pa);
 	ufs_mark(0x1a, 0, 0, 0);
 	return "xnu returned";
