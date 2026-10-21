@@ -32,3 +32,4 @@ void con_dash(unsigned x, unsigned y, unsigned w, unsigned h, uint32_t c);
 void con_line(int row_no, const char *label, const char *a, uint32_t va,
 	      const char *b, uint32_t vb);
 void con_set_row(int r);
+int con_get_row(void);

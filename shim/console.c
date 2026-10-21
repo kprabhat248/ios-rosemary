@@ -216,3 +216,10 @@ void con_set_row(int r)
 {
 	row = r;
 }
+
+/* v42: save the console's flowing row around pinned-row writes so the
+ * loader's BA pins don't reflow everything printed after them. */
+int con_get_row(void)
+{
+	return row;
+}

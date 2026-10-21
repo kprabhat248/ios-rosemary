@@ -224,8 +224,21 @@ def traparm_patch(buf, m):
     want, = struct.unpack_from('<I', buf, off_site)
     assert want == 0xD518C000, f'v38 traparm site mismatch: {want:#010x} != 0xD518C000 (msr VBAR_EL1,x0)'
     struct.pack_into('<I', buf, off_site, 0xD2800849)		# movz x9, #0x42
+    # v42: keep the shim's trap armed PAST the kernel's second VBAR install
+    # (_start's tail, sfc+0x33C, msr vbar_el1,x0 before the MMU enable). From
+    # that msr the kernel owns its own vectors, so the v38 arm went blind
+    # exactly where the wall now lives (PT stores, tcr/ttbr/mair, sctlr MMU
+    # on, bl clean-helper). QEMU boots this whole path (SWEET EARLY 1-20),
+    # so any fault here is hardware-specific — and with the shim's VBAR it
+    # is recorded as stage 0x1B with the exact ELR/ESR/FAR.
+    off_t2 = seg['fileoff'] + (sfc - seg['vmaddr']) + 0x33C
+    want2, = struct.unpack_from('<I', buf, off_t2)
+    assert want2 == 0xD518C000, f'v42 traparm2 site mismatch: {want2:#010x} != 0xD518C000 (msr vbar_el1,x0)'
+    struct.pack_into('<I', buf, off_t2, 0xD2800849)		# movz x9, #0x42
     return dict(entry=hex(entry), sfc=hex(sfc), fileoff=hex(off_site),
-                was='msr VBAR_EL1,x0', now='movz x9,#0x42')
+                was='msr VBAR_EL1,x0', now='movz x9,#0x42',
+                t2fileoff=hex(off_t2), t2was='msr vbar_el1,x0 (sfc+0x33C)',
+                t2now='movz x9,#0x42')
 
 
 def zero_band_patch(buf, m):
