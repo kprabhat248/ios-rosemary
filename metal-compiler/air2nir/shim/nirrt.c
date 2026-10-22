@@ -67,13 +67,22 @@ nirrt_imm_f32(nirrt_sh *s, float x)
    return nir_imm_float((*s).b, x);
 }
 
+/* x broadcast to `comps` components (splat constants from AIR). */
 nirrt_def
-nirrt_load_global_f32(nirrt_sh *s, nirrt_def addr_u32)
+nirrt_splat_f32(nirrt_sh *s, float x, unsigned comps)
 {
-   nir_def *v = nir_load_global((*s).b, 1, 32, addr_u32, .align_mul = 4);
-   if (v->bit_size != 32)
-      v = nir_u2u32((*s).b, v);
-   return v;
+   if (comps == 1)
+      return nir_imm_float((*s).b, x);
+   nir_def *v = nir_imm_float((*s).b, x);
+   return nir_replicate((*s).b, v, comps);
+}
+
+/* Unaligned-agnostic global load: comps x 32-bit at addr. */
+nirrt_def
+nirrt_load_global_f32(nirrt_sh *s, nirrt_def addr_u32, unsigned comps,
+                      unsigned align_mul)
+{
+   return nir_load_global((*s).b, comps, 32, addr_u32, .align_mul = align_mul);
 }
 
 nirrt_def
@@ -88,10 +97,29 @@ nirrt_fadd_f32(nirrt_sh *s, nirrt_def a, nirrt_def b)
    return nir_fadd((*s).b, a, b);
 }
 
-void
-nirrt_store_global_f32(nirrt_sh *s, nirrt_def val, nirrt_def addr_u32)
+nirrt_def
+nirrt_fdiv_f32(nirrt_sh *s, nirrt_def a, nirrt_def b)
 {
-   nir_store_global((*s).b, val, addr_u32, .align_mul = 4);
+   return nir_fdiv((*s).b, a, b);
+}
+
+nirrt_def
+nirrt_iadd_u32(nirrt_sh *s, nirrt_def a, nirrt_def b)
+{
+   return nir_iadd((*s).b, a, b);
+}
+
+nirrt_def
+nirrt_isub_u32(nirrt_sh *s, nirrt_def a, nirrt_def b)
+{
+   return nir_isub((*s).b, a, b);
+}
+
+void
+nirrt_store_global_f32(nirrt_sh *s, nirrt_def val, nirrt_def addr_u32,
+                       unsigned align_mul)
+{
+   nir_store_global((*s).b, val, addr_u32, .align_mul = align_mul);
 }
 
 /* Compile to ISA: bifrost_preprocess_nir + bifrost_compile_shader_nir.

@@ -53,10 +53,19 @@ Legacy hop kept for reference only: metal2vulkan (AIR -> SPIR-V ->
    (arch=7 = Bifrost 7 = G76) and emits **128 bytes of real G76 Bifrost ISA**
    (`STORE.i128` visible in `pan_disassemble`). Run with
    `harness/build-nirfbasic.sh`.
-3. air2nir v1: generate tri.metal's NIR (vs_main/fs_main -> nir_load_input /
-   nir_store_output) and feed it through the same back end.
-4. Rust front-end AIR -> NIR: parse AIR, map `air.*` intrinsics 1:1
-   (texture/barrier/atomic/discard/derivatives recorded in `air/`).
+3. **air2nir v1.1** — DONE: real AIR bitcode from Apple's `metal` CLI
+   (`air/tri.air`, `air/vec.air`) parses with llvm-sys, `ck_main` /
+   `vec4_kernel` walk maps zext/gep/load/fmul/fadd/fdiv/store + i32
+   add/sub 1:1 onto NIR through the `air2nir/shim/nirrt.c` facade, and
+   compiles to **160 bytes of real G76 ISA** (vector: `gid<<4` +
+   `LOAD.i128` + 4-lane `FMA.f32 x*2+1` + `STORE.i128`). Run:
+   `LLVM_SYS_231_PREFIX=$(brew --prefix llvm) cargo run -C air2nir --
+   ../air/vec.air`. v1 notes: i32 kernel params -> gid sysval, buffer
+   bases 0 until the descriptor layer exists; SSA keyed by value-pointer
+   identity (AIR bitcode names are empty).
+4. vs/fs stages (v2): panvk-style var/IO lowering in the shim
+   (`nir_lower_io` + `nir_assign_io_var_locations` +
+   `pan_nir_lower_fs_outputs/fs_inputs`, ref panvk_vX_shader.c).
 5. Kernel side: submit `.mali` blobs via mali_kbase (or our own kbase shim),
    framebuffer output via Metal driver shim.
 6. Metal API: `libMTLCompiler` wrapper so the device's `MTLDevice` dispatch

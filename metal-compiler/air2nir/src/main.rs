@@ -1,8 +1,7 @@
-// air2nir v1: AIR bitcode -> Mesa NIR via the nirrt C facade -> Bifrost ISA.
-//
-// v1 scope: compute kernels — scalar f32 ops on a device float buffer (the
-// tri.metal ck_main shape: zext/gep/load/fmul/fadd/store). Params are mapped
-// to runtime sysvals until the descriptor layer exists: i32 kernel params
+// air2nir v1.1: AIR bitcode -> Mesa NIR via the nirrt C facade -> Bifrost
+// ISA. Compute kernels: scalar + <=4-wide f32 ops on device buffers
+// (zext/gep/load/fmul/fadd/fdiv/store, u32 add/sub). Params are mapped to
+// runtime sysvals until the descriptor layer exists: i32 kernel params
 // become thread_position_in_grid.x, buffer args contribute a base of 0.
 // vs/fs stages are v2 (panvk-style var/IO lowering).
 //
@@ -23,10 +22,24 @@ extern "C" {
     fn nirrt_sysval_global_id_x(s: *mut c_char) -> NirDef;
     fn nirrt_ishl_imm_u32(s: *mut c_char, v: NirDef, shift: c_uint) -> NirDef;
     fn nirrt_imm_f32(s: *mut c_char, x: f32) -> NirDef;
-    fn nirrt_load_global_f32(s: *mut c_char, addr: NirDef) -> NirDef;
+    fn nirrt_splat_f32(s: *mut c_char, x: f32, comps: c_uint) -> NirDef;
+    fn nirrt_load_global_f32(
+        s: *mut c_char,
+        addr: NirDef,
+        comps: c_uint,
+        align_mul: c_uint,
+    ) -> NirDef;
     fn nirrt_fmul_f32(s: *mut c_char, a: NirDef, b: NirDef) -> NirDef;
     fn nirrt_fadd_f32(s: *mut c_char, a: NirDef, b: NirDef) -> NirDef;
-    fn nirrt_store_global_f32(s: *mut c_char, val: NirDef, addr: NirDef);
+    fn nirrt_fdiv_f32(s: *mut c_char, a: NirDef, b: NirDef) -> NirDef;
+    fn nirrt_iadd_u32(s: *mut c_char, a: NirDef, b: NirDef) -> NirDef;
+    fn nirrt_isub_u32(s: *mut c_char, a: NirDef, b: NirDef) -> NirDef;
+    fn nirrt_store_global_f32(
+        s: *mut c_char,
+        val: NirDef,
+        addr: NirDef,
+        align_mul: c_uint,
+    );
     fn nirrt_compile(
         s: *mut c_char,
         arch: c_uint,
@@ -51,9 +64,9 @@ use llvm_sys::LLVMOpcode::*;
 
 #[derive(Clone, Copy)]
 enum Val {
-    F32(NirDef),     // an f32 SSA value
-    I32(NirDef),     // a u32 SSA value (gid for now)
-    AddrGid(NirDef), // element address on a device float buffer, gid-indexed
+    F32(NirDef, usize), // an f32 scalar (1) or vector (2..4) SSA value
+    I32(NirDef, usize), // a u32 scalar sysval/gid for now
+    Addr(NirDef),       // byte address on a device buffer (gep-computed)
 }
 
 struct Emitter {
@@ -66,18 +79,34 @@ impl Emitter {
         v as usize
     }
 
-    /// Resolve an f32 operand: an F32 SSA value, or an f32 constant.
-    unsafe fn f32(&mut self, op: LLVMValueRef, tag: &str) -> Option<NirDef> {
+    /// Resolve an f32 operand: an F32 SSA value, or a (splat) constant
+    /// broadcast to `comps` components so NIR vector ops type-check.
+    unsafe fn f32(&mut self, op: LLVMValueRef, tag: &str, comps: usize) -> Option<NirDef> {
         if LLVMIsConstant(op) == 1 {
             let c = const_f32(op)?;
-            Some(nirrt_imm_f32(self.sh, c))
+            Some(nirrt_splat_f32(self.sh, c, comps as u32))
         } else {
             match self.vals.get(&Self::key(op)) {
-                Some(Val::F32(d)) => Some(*d),
+                Some(Val::F32(d, _)) => Some(*d),
                 _ => {
                     eprintln!("   ! operand {:?} on {} not yet mapped", llvm_desc(op), tag);
                     None
                 }
+            }
+        }
+    }
+
+    /// Resolve a u32 operand: an I32 SSA value (v1.1: no i32 constants yet).
+    unsafe fn i32(&mut self, op: LLVMValueRef, tag: &str) -> Option<NirDef> {
+        if LLVMIsConstant(op) == 1 {
+            eprintln!("   ! i32 constant on {} (v1.1 scope)", tag);
+            return None;
+        }
+        match self.vals.get(&Self::key(op)) {
+            Some(Val::I32(d, _)) => Some(*d),
+            _ => {
+                eprintln!("   ! i32 operand {:?} on {} not yet mapped", llvm_desc(op), tag);
+                None
             }
         }
     }
@@ -87,60 +116,81 @@ impl Emitter {
         match LLVMGetInstructionOpcode(ins) {
             LLVMZExt => {
                 // zext i32 gid -> i64: our address math stays in u32; carry it
-                let src = self
-                    .vals
-                    .get(&Self::key(LLVMGetOperand(ins, 0)))
-                    .and_then(|v| match v {
-                        Val::I32(d) => Some(*d),
-                        _ => None,
-                    });
+                let n = LLVMGetOperand(ins, 0);
+                let src = self.vals.get(&Self::key(n)).and_then(|v| match v {
+                    Val::I32(d, c) => Some((*d, *c)),
+                    _ => None,
+                });
                 match src {
-                    Some(d) => {
-                        self.vals.insert(dest, Val::I32(d));
+                    Some((d, c)) => {
+                        self.vals.insert(dest, Val::I32(d, c));
                     }
                     None => eprintln!("   ! zext src not an i32 gid (v1 scope)"),
                 }
             }
             LLVMGetElementPtr => {
-                // gep float, ptr %buf, i64 %gid -> element address is the gid
+                // gep <elem>, ptr %buf, i64 %gid ->
+                // byte address = gid << log2(scalar bytes * comps)
                 let idx = self.vals.get(&Self::key(LLVMGetOperand(ins, 1))).copied();
-                match idx {
-                    Some(Val::I32(gid)) => {
-                        self.vals.insert(dest, Val::AddrGid(gid));
+                let st = LLVMGetGEPSourceElementType(ins);
+                let shift =
+                    elem_size_log2(st).map(|s| s + vcomps(st).trailing_zeros());
+                match (idx, shift) {
+                    (Some(Val::I32(gid, _)), Some(s)) => {
+                        let addr = nirrt_ishl_imm_u32(self.sh, gid, s);
+                        self.vals.insert(dest, Val::Addr(addr));
                     }
-                    _ => eprintln!("   ! gep index not gid (v1 scope)"),
+                    _ => eprintln!(
+                        "   ! gep not gid-indexed or unsupported elem type (v1 scope)"
+                    ),
                 }
             }
             LLVMLoad => {
                 let ptr = self.vals.get(&Self::key(LLVMGetOperand(ins, 0))).copied();
-                if let Some(Val::AddrGid(gid)) = ptr {
-                    let addr = nirrt_ishl_imm_u32(self.sh, gid, 2); // float elems
-                    let v = nirrt_load_global_f32(self.sh, addr);
-                    self.vals.insert(dest, Val::F32(v));
+                let comps = vcomps(LLVMTypeOf(ins));
+                let align = 4 * comps as u32; // natural alignment of the access
+                if let (Some(Val::Addr(addr)), c @ 1..=4) = (ptr, comps) {
+                    let v = nirrt_load_global_f32(self.sh, addr, c as u32, align);
+                    self.vals.insert(dest, Val::F32(v, c));
                 } else {
                     eprintln!("   ! load from unsupported ptr (v1 scope)");
                 }
             }
             LLVMStore => {
-                let val = self.f32(LLVMGetOperand(ins, 0), "store");
+                let dest_ty = LLVMTypeOf(LLVMGetOperand(ins, 0));
+                let comps = vcomps(dest_ty);
+                let val = self.f32(LLVMGetOperand(ins, 0), "store", comps);
                 let ptr = self.vals.get(&Self::key(LLVMGetOperand(ins, 1))).copied();
-                if let (Some(val), Some(Val::AddrGid(gid))) = (val, ptr) {
-                    let addr = nirrt_ishl_imm_u32(self.sh, gid, 2);
-                    nirrt_store_global_f32(self.sh, val, addr);
+                if let (Some(val), Some(Val::Addr(addr))) = (val, ptr) {
+                    nirrt_store_global_f32(self.sh, val, addr, 4 * comps as u32);
                 } else {
                     eprintln!("   ! store left unmapped (v1 scope)");
                 }
             }
-            LLVMFMul | LLVMFAdd => {
-                let a = self.f32(LLVMGetOperand(ins, 0), "arith");
-                let b = self.f32(LLVMGetOperand(ins, 1), "arith");
+            LLVMFMul | LLVMFAdd | LLVMFDiv => {
+                let comps = vcomps(LLVMTypeOf(ins));
+                let a = self.f32(LLVMGetOperand(ins, 0), "arith", comps);
+                let b = self.f32(LLVMGetOperand(ins, 1), "arith", comps);
                 if let (Some(a), Some(b)) = (a, b) {
-                    let v = if LLVMGetInstructionOpcode(ins) == LLVMFMul {
-                        nirrt_fmul_f32(self.sh, a, b)
-                    } else {
-                        nirrt_fadd_f32(self.sh, a, b)
+                    let v = match LLVMGetInstructionOpcode(ins) {
+                        LLVMFMul => nirrt_fmul_f32(self.sh, a, b),
+                        LLVMFAdd => nirrt_fadd_f32(self.sh, a, b),
+                        _ => nirrt_fdiv_f32(self.sh, a, b),
                     };
-                    self.vals.insert(dest, Val::F32(v));
+                    self.vals.insert(dest, Val::F32(v, comps));
+                }
+            }
+            LLVMAdd | LLVMSub => {
+                let comps = vcomps(LLVMTypeOf(ins));
+                let a = self.i32(LLVMGetOperand(ins, 0), "i32 arith");
+                let b = self.i32(LLVMGetOperand(ins, 1), "i32 arith");
+                if let (Some(a), Some(b)) = (a, b) {
+                    let v = if LLVMGetInstructionOpcode(ins) == LLVMAdd {
+                        nirrt_iadd_u32(self.sh, a, b)
+                    } else {
+                        nirrt_isub_u32(self.sh, a, b)
+                    };
+                    self.vals.insert(dest, Val::I32(v, comps));
                 }
             }
             LLVMRet => {} // kernel body end; compile() follows
@@ -149,16 +199,54 @@ impl Emitter {
     }
 }
 
-/// Scalar f32 constant printed by LLVM ("float 2.000000e+00").
+/// Read an f32 constant straight from the constant object (splat vector
+/// constants included) — the printed form is not reliable to parse.
 unsafe fn const_f32(v: LLVMValueRef) -> Option<f32> {
     if LLVMIsConstant(v) != 1 {
         return None;
     }
-    let p = LLVMPrintValueToString(v);
-    let s = CStr::from_ptr(p).to_string_lossy().into_owned();
-    LLVMDisposeMessage(p);
-    let s = s.split_whitespace().last()?;
-    s.parse::<f64>().ok().map(|d| d as f32)
+    let el = if LLVMGetTypeKind(LLVMTypeOf(v))
+        == llvm_sys::LLVMTypeKind::LLVMVectorTypeKind
+    {
+        LLVMGetElementAsConstant(v, 0)
+    } else {
+        v
+    };
+    let mut loses = 0i32;
+    let d = LLVMConstRealGetDouble(el, &mut loses);
+    Some(d as f32)
+}
+
+/// Number of vector components the value carries (1 for scalars).
+unsafe fn vcomps(t: LLVMTypeRef) -> usize {
+    match LLVMGetTypeKind(t) {
+        llvm_sys::LLVMTypeKind::LLVMVectorTypeKind => LLVMGetVectorSize(t) as usize,
+        _ => 1,
+    }
+}
+
+/// log2 of the scalar element type's size in bytes (for gep address math).
+/// v1.1 covers the flat types that appear in our probe kernels; vector
+/// multipliers are added by the caller.
+unsafe fn elem_size_log2(t: LLVMTypeRef) -> Option<u32> {
+    let base = match LLVMGetTypeKind(t) {
+        llvm_sys::LLVMTypeKind::LLVMVectorTypeKind => LLVMGetElementType(t),
+        _ => t,
+    };
+    let size: u64 = match LLVMGetTypeKind(base) {
+        llvm_sys::LLVMTypeKind::LLVMIntegerTypeKind => match LLVMGetIntTypeWidth(base) {
+            8 => 1,
+            16 => 2,
+            32 => 4,
+            64 => 8,
+            _ => return None,
+        },
+        llvm_sys::LLVMTypeKind::LLVMHalfTypeKind => 2,
+        llvm_sys::LLVMTypeKind::LLVMFloatTypeKind => 4,
+        llvm_sys::LLVMTypeKind::LLVMDoubleTypeKind => 8,
+        _ => return None,
+    };
+    Some(size.trailing_zeros() as u32)
 }
 
 /// Function name (AIR functions are named; only SSA values aren't).
@@ -213,7 +301,11 @@ fn main() {
         while !f.is_null() {
             let next = LLVMGetNextFunction(f); // grab first: emit may not touch f
             let fname = fn_name(f);
-            if fname.starts_with("ck_") {
+            // kernels: defined functions returning void (tri's vs/fs are not)
+            let is_kernel = LLVMIsDeclaration(f) == 0
+                && LLVMGetTypeKind(LLVMGetReturnType(LLVMGlobalGetValueType(f)))
+                    == llvm_sys::LLVMTypeKind::LLVMVoidTypeKind;
+            if is_kernel {
                 println!("[kernel] {}", fname);
 
                 let sh = nirrt_shader_new(G76_ARCH, MESA_SHADER_KERNEL);
@@ -230,7 +322,7 @@ fn main() {
                     let t = LLVMTypeOf(p);
                     if LLVMGetTypeKind(t) == llvm_sys::LLVMTypeKind::LLVMIntegerTypeKind {
                         let gid = nirrt_sysval_global_id_x(sh);
-                        em.vals.insert(Emitter::key(p), Val::I32(gid));
+                        em.vals.insert(Emitter::key(p), Val::I32(gid, 1));
                         println!("   arg{}: i32 -> gid sysval", i);
                     } else {
                         println!("   arg{}: <pointer> -> buffer base 0", i);
