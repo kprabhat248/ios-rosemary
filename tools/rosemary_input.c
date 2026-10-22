@@ -430,6 +430,16 @@ static void input_thread(void *arg, int result)
             last_pwr_down = cur_power_down;
         }
 
+        /* Combo: Volume Up + Volume Down pressed simultaneously = Home / Unlock */
+        static int last_combo_unlock = 0;
+        int cur_combo_unlock = (cur_vdown_down && cur_volup_down);
+        if (cur_combo_unlock && !last_combo_unlock) {
+            sys_sweet_hid_key(3, 1);
+            sys_IOSleep(50);
+            sys_sweet_hid_key(3, 0);
+        }
+        last_combo_unlock = cur_combo_unlock;
+
         /* --- 2. Poll Touch Controllers on I2C0 --- */
         if (i2c0) {
             int touch_handled = 0;
@@ -441,11 +451,9 @@ static void input_thread(void *arg, int result)
                 if (count > 0 && count <= 10) {
                     uint16_t tx = ((d[3] & 0x0f) << 8) | d[4];
                     uint16_t ty = ((d[5] & 0x0f) << 8) | d[6];
-                    int event = (d[3] >> 6) & 3;
-                    int down = (event == 0 || event == 2);
                     if (tx < 1080 && ty < 2400) {
-                        sys_sweet_hid_touch(0, down, (int)tx, (int)ty);
-                        last_touch_down = down;
+                        sys_sweet_hid_touch(0, 1, (int)tx, (int)ty);
+                        last_touch_down = 1;
                         last_touch_x = (int)tx;
                         last_touch_y = (int)ty;
                         touch_handled = 1;
@@ -463,11 +471,9 @@ static void input_thread(void *arg, int result)
                 if (count > 0 && count <= 10) {
                     uint16_t tx = ((d[1] & 0x0f) << 8) | d[2];
                     uint16_t ty = ((d[3] & 0x0f) << 8) | d[4];
-                    int event = (d[1] >> 6) & 3;
-                    int down = (event == 0 || event == 2);
                     if (tx < 1080 && ty < 2400) {
-                        sys_sweet_hid_touch(0, down, (int)tx, (int)ty);
-                        last_touch_down = down;
+                        sys_sweet_hid_touch(0, 1, (int)tx, (int)ty);
+                        last_touch_down = 1;
                         last_touch_x = (int)tx;
                         last_touch_y = (int)ty;
                         touch_handled = 1;
@@ -547,7 +553,7 @@ static void input_thread(void *arg, int result)
             }
         }
 
-        sys_IOSleep(20); /* 50 Hz poll interval */
+        sys_IOSleep(10); /* 100 Hz poll interval */
     }
 }
 
