@@ -27,6 +27,16 @@ nirrt_def nirrt_isub_u32(nirrt_sh *s, nirrt_def a, nirrt_def b);
 void      nirrt_store_global_f32(nirrt_sh *s, nirrt_def val, nirrt_def addr,
                                  unsigned align_mul);
 
+/* v2 stage I/O */
+nirrt_def nirrt_load_input_f32(nirrt_sh *s, unsigned loc, unsigned comps);
+void      nirrt_store_output_f32(nirrt_sh *s, nirrt_def val, unsigned loc,
+                                 unsigned comps);
+nirrt_def nirrt_imm_vec_f32(nirrt_sh *s, const float *xs, unsigned comps);
+nirrt_def nirrt_pad_zero_f32(nirrt_sh *s, nirrt_def v, unsigned dst_comps);
+nirrt_def nirrt_insert_imm_f32(nirrt_sh *s, nirrt_def vec, unsigned comps,
+                               unsigned idx, float x);
+nirrt_def nirrt_sysval_vertex_id(nirrt_sh *s);
+
 int       nirrt_compile(nirrt_sh *s, unsigned arch, unsigned gpu_id,
                         const char *disasm_path, void **isa, size_t *isa_size);
 void      nirrt_isa_free(void *isa);

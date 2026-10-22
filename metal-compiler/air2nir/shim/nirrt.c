@@ -18,7 +18,7 @@
 struct nirrt_sh {
    nir_shader *nir;
    nir_builder *b;
-   /* pan_compile_inputs / binary are per-compile, not stored here */
+   struct pan_varying_layout varying_layout;
 };
 
 nirrt_sh *
@@ -122,19 +122,122 @@ nirrt_store_global_f32(nirrt_sh *s, nirrt_def val, nirrt_def addr_u32,
    nir_store_global((*s).b, val, addr_u32, .align_mul = align_mul);
 }
 
-/* Compile to ISA: bifrost_preprocess_nir + bifrost_compile_shader_nir.
- * Returns bytes written (0 on failure). Disassembles into disasm_path when
- * non-NULL, and returns the raw ISA bytes in *isa (free via nirrt_isa_free). */
+/* ---- v2: pipeline stage I/O (VS attributes / varyings / FS colors) ---- */
+
+nirrt_def
+nirrt_load_input_f32(nirrt_sh *s, unsigned loc, unsigned comps)
+{
+   return nir_load_input((*s).b, comps, 32, nir_imm_int((*s).b, 0),
+                         .base = loc,
+                         .io_semantics = (struct nir_io_semantics){
+                            .location = loc,
+                            .num_slots = 1,
+                         });
+}
+
+void
+nirrt_store_output_f32(nirrt_sh *s, nirrt_def val, unsigned loc,
+                       unsigned comps)
+{
+   nir_store_output((*s).b, val, nir_imm_int((*s).b, 0),
+                    .base = loc,
+                    .write_mask = (0xfu >> (4 - comps)),
+                    .component = 0,
+                    .src_type = nir_type_float32,
+                    .io_semantics = (struct nir_io_semantics){
+                       .location = loc,
+                       .num_slots = 1,
+                    });
+}
+
+nirrt_def
+nirrt_imm_vec_f32(nirrt_sh *s, const float *xs, unsigned comps)
+{
+   nir_def *ch[8];
+   for (unsigned i = 0; i < comps; i++)
+      ch[i] = nir_imm_float((*s).b, xs[i]);
+   return nir_vec((*s).b, ch, comps);
+}
+
+/* Pad/grow a vector to dst comps; new components are 0.0 */
+nirrt_def
+nirrt_pad_zero_f32(nirrt_sh *s, nirrt_def v, unsigned dst_comps)
+{
+   nir_def *ch[8];
+   for (unsigned i = 0; i < dst_comps; i++)
+      ch[i] = (v->num_components > i) ? nir_channel((*s).b, v, i)
+                                       : nir_imm_float((*s).b, 0.0f);
+   return nir_vec((*s).b, ch, dst_comps);
+}
+
+/* Overwrite component idx of vec with scalar x (vec grows to comps). */
+nirrt_def
+nirrt_insert_imm_f32(nirrt_sh *s, nirrt_def vec, unsigned comps, unsigned idx,
+                     float x)
+{
+   nir_def *ch[8];
+   for (unsigned i = 0; i < comps; i++)
+      ch[i] = (i == idx) ? nir_imm_float((*s).b, x)
+                         : ((vec->num_components > i)
+                               ? nir_channel((*s).b, vec, i)
+                               : nir_imm_float((*s).b, 0.0f));
+   return nir_vec((*s).b, ch, comps);
+}
+
+/* gl_VertexID (pan_nir_lower_vertex_id rewrites for arch <= 7). */
+nirrt_def
+nirrt_sysval_vertex_id(nirrt_sh *s)
+{
+   return nir_load_vertex_id((*s).b);
+}
+
+/* v2: identity viewport (scale 1 / offset 0) inlined for the loads
+ * nir_lower_viewport_transform emits; the descriptor layer (v2.1) will
+ * drive them per-draw instead. */
+static bool
+inline_viewport_sysvals(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_viewport_scale &&
+       intr->intrinsic != nir_intrinsic_load_viewport_offset)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   float x = (intr->intrinsic == nir_intrinsic_load_viewport_scale) ? 1.0f : 0.0f;
+   nir_def *ch[NIR_MAX_VEC_COMPONENTS];
+   for (unsigned i = 0; i < intr->def.num_components; i++)
+      ch[i] = nir_imm_float(b, x);
+   nir_def_replace(&intr->def, nir_vec(b, ch, intr->def.num_components));
+   return true;
+}
+
+/* Compile to ISA: driver flow per pan_compiler.h — preprocess,
+ * postprocess (runs pan_nir_lower_vs_outputs / fs_outputs with the
+ * varying layout), then pan_shader_compile. Returns bytes written (0 on
+ * failure). Disassembles into disasm_path when non-NULL, and returns the
+ * raw ISA bytes in *isa (free via nirrt_isa_free). */
 int
 nirrt_compile(nirrt_sh *s, unsigned arch, unsigned gpu_id, const char *disasm_path,
              void **isa, size_t *isa_size)
 {
+   struct pan_compile_inputs inputs = {.arch = arch, .no_idvs = true};
+   inputs.fau.promote_immediates = true;
+
+   if (s->nir->info.stage == MESA_SHADER_VERTEX) {
+      pan_varying_collect_formats(&s->varying_layout, s->nir, arch);
+      pan_build_varying_layout_compact(&s->varying_layout, s->nir, arch);
+      inputs.varying_layout = &s->varying_layout;
+   }
+
    bifrost_preprocess_nir(s->nir, arch);
 
-   struct pan_compile_inputs inputs = {.arch = arch};
-   struct util_dynarray binary = {0, 0, 0, 0};
    struct pan_shader_info info = {0};
-   bifrost_compile_shader_nir(s->nir, &inputs, &binary, &info);
+   pan_postprocess_nir(s->nir, &inputs, &info);
+
+   NIR_PASS(_, s->nir, nir_shader_intrinsics_pass, inline_viewport_sysvals,
+            nir_metadata_control_flow, NULL);
+
+   struct util_dynarray binary = {0, 0, 0, 0};
+   pan_shader_compile(s->nir, &inputs, &binary, &info);
 
    size_t n = binary.size;
    if (isa)
