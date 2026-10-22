@@ -47,8 +47,8 @@ BOARDS = {
         # so readers see rosemary as the most specific name.
         gicd=0x0c000000, gicd_size=0x40000,
         gicr=0x0c040000, gicr_size=0x200000,
-        fb=0x7e605000, fb_size=0x17e8000,
-        fb_w=1080, fb_h=2400, fb_stride=4352,  # mtkfb x_virt=1088 * 4 (M0)
+        fb=0x7bd20000, fb_size=0x17e8000,
+        fb_w=1080, fb_h=2400, fb_stride=4352,  # mtkfb x_virt=1088 * 4 (M0, scanout FB)
         ufs=0x11270000, ufs_size=0x2300, ufs_compat='mediatek,mt8183-ufshci',
         timebase=13000000, vtimer_intid=27,   # 13MHz MTK timer, DT <GIC_PPI 11>
         phys_base=0x100000000, mem_size=0xc0000000,

@@ -145,8 +145,7 @@ const char *loader_boot(uintptr_t dtb)
 	con_line(5, "PTCKL", "sum=", (uint32_t)ck, 0, 0);
 	con_line(6, "PTCKH", "sum=", (uint32_t)(ck >> 32), 0, 0);
 	ufs_mark(0x30, bootzone_pa, (uint32_t)ck, (uint32_t)(ck >> 32));
-	ufs_sticky(0x30);	/* v47: the 0x24 pre-jump mark and everything
-				 * after may not overwrite the checksum */
+	ufs_sticky(0x25);	/* v47/v55: allow pre-jump stage 0x25 to record post-wdt-disarm state */
 	/* v53: NZ0 (deepest) was erased ~1s post-print in v52 (row 12).
 	 * Print order reversed: deepest word LAST at row 17. */
 	static const char hx[] = "0123456789ABCDEF";
@@ -338,6 +337,63 @@ const char *loader_boot(uintptr_t dtb)
 		e[i] = entry_words[i];
 	s[0] = sfc_words[0]; s[1] = sfc_words[1];
 	__asm__ volatile("dsb sy; ic iallu; dsb sy; isb");
+
+#ifdef BOARD_ROSEMARY
+	/* 1. Kick and disarm MTK TOPRGU AP hardware watchdog @0x10007000:
+	 *    RESTART = 0x1971 (kick key)
+	 *    MODE = (current_mode & ~1) | 0x22000000 (key 0x22000000, EN=0)
+	 *    Also write with bit 4 set: (current_mode & ~1) | 0x22000010 */
+	*(volatile uint32_t *)0x10007008UL = 0x1971;
+	uint32_t m = *(volatile uint32_t *)0x10007000UL;
+	*(volatile uint32_t *)0x10007000UL = (m & ~1U) | 0x22000000UL;
+	*(volatile uint32_t *)0x10007000UL = (m & ~1U) | 0x22000010UL;
+	*(volatile uint32_t *)0x10007008UL = 0x1971;
+
+	/* 2. Disarm MTK security_ao hardware watchdog @0x1001a000 (armed by LK):
+	 *    Unlock key 0xad98 -> 0x1001a100, clear WDT_VAL at 0x1001a080,
+	 *    clear enable bit at 0x1001a108, re-lock 0 -> 0x1001a100 */
+	*(volatile uint32_t *)0x1001a100UL = 0xad98UL;
+	*(volatile uint32_t *)0x1001a080UL = 0;
+	*(volatile uint32_t *)0x1001a108UL = 0;
+	*(volatile uint32_t *)0x1001a100UL = 0;
+
+	/* 3. Disarm MTK SPM PCM watchdog @0x10006000 directly in hardware:
+	 *    - Unlock SPM register writes with SPM_REGWR_CFG_KEY (0x0b160001) to 0x10006000
+	 *    - Clear PCM_WDT_EN (bit 8) and PCM_WDT_WAKE_MODE (bit 9) in PCM_CON1 (0x1000601c)
+	 *    - Clear PCM_WDT_VAL (0x10006024) */
+	*(volatile uint32_t *)0x10006000UL = 0x0b160001UL;
+	uint32_t con1 = *(volatile uint32_t *)0x1000601cUL;
+	*(volatile uint32_t *)0x1000601cUL = 0x0b160000UL | (con1 & ~(3U << 8));
+	*(volatile uint32_t *)0x10006024UL = 0;
+
+	/* 4. Disarm / extend MediaTek SPM/PCM watchdog via ATF SMC:
+	 *    First set a large timeout (86400 seconds = 24h) in case watchdog cannot be disabled,
+	 *    then call with enable=0 to disable it. */
+	{
+		register uint64_t w_x0 __asm__("x0") = 0xC200022AUL;
+		register uint64_t w_x1 __asm__("x1") = 8;
+		register uint64_t w_x2 __asm__("x2") = 1;
+		register uint64_t w_x3 __asm__("x3") = 86400UL;
+		__asm__ volatile("smc #0"
+				 : "+r"(w_x0), "+r"(w_x1), "+r"(w_x2), "+r"(w_x3)
+				 :
+				 : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+				   "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+	}
+	{
+		register uint64_t w_x0 __asm__("x0") = 0xC200022AUL;
+		register uint64_t w_x1 __asm__("x1") = 8;
+		register uint64_t w_x2 __asm__("x2") = 0;
+		register uint64_t w_x3 __asm__("x3") = 0;
+		__asm__ volatile("smc #0"
+				 : "+r"(w_x0), "+r"(w_x1), "+r"(w_x2), "+r"(w_x3)
+				 :
+				 : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11",
+				   "x12", "x13", "x14", "x15", "x16", "x17", "memory");
+	}
+	__asm__ volatile("dsb sy; isb" ::: "memory");
+	ufs_mark(0x25, *(volatile uint32_t *)0x10006024UL, *(volatile uint32_t *)0x1000612cUL, *(volatile uint32_t *)0x1000601cUL);
+#endif
 
 	((xnu_entry_t)entry_pa)(ba_pa);
 	ufs_mark(0x1a, 0, 0, 0);

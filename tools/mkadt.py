@@ -53,7 +53,7 @@ def node(name, props=(), children=()):
     return n
 
 
-def build(seed=None, qemu=False, highmem=False, board='sweet'):
+def build(seed=None, qemu=False, highmem=False, board='sweet', native=False):
     """One tree per board (mkboard.BOARDS); qemu=True overrides only the GIC
     addresses and CNTFRQ with QEMU virt's (tools/qemu-sweet.py), keeping the
     selected board's everything else."""
@@ -172,8 +172,8 @@ def build(seed=None, qemu=False, highmem=False, board='sweet'):
             ph(),
             ('device_type', cstr('display-subsystem')),
             ('compatible', cstr('sweet,display')),
-            ('canvas-width', u32(1125)),
-            ('canvas-height', u32(2436)),
+            ('canvas-width', u32(b['fb_w'] if native else 1125)),
+            ('canvas-height', u32(b['fb_h'] if native else 2436)),
         ])])
 
     # Node name stays 'sweet-fbcon' on both boards: patch 0003 looks it up by
@@ -238,7 +238,7 @@ if __name__ == '__main__':
     if board not in mkboard.BOARDS:
         raise SystemExit(f'unknown --board {board!r} (one of {sorted(mkboard.BOARDS)})')
     out = argv[0]          # OUT.adt first, flags after (historic usage)
-    root = build(qemu='--qemu' in argv, highmem='--highmem' in argv, board=board)
+    root = build(qemu='--qemu' in argv, highmem='--highmem' in argv, board=board, native='--native' in argv)
     blob = adt.serialize(root)
     open(out, 'wb').write(blob)
     if '--dump' in argv:

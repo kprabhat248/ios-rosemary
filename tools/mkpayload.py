@@ -200,6 +200,266 @@ def paint_patch(buf, m, fb, stride):
         assert got == w, f'v37 paint site sfc+{k:#x} mismatch: {got:#010x} != {w:#010x}'
     for k, w in new.items():
         struct.pack_into('<I', buf, off_sfc + k, w)
+
+    # 2) Bootstrap page table L2 entries:
+    fb_block = fb & ~0x01FFFFFF
+    # Rosemary framebuffer 0x7bd20000 straddles TWO 32-MB L2 blocks:
+    # Block 61 (0x7a000000): covers rows 0..690
+    # Block 62 (0x7c000000): covers rows 691..2400 (including bottom green progress bar at y=2368)
+    # Map both blocks directly into L2 table at x25 + 0x8000.
+    w_check, = struct.unpack_from('<I', buf, off_sfc + 0x24c)
+    if w_check == 0xF2E0000A: # movk x10, #0, lsl #48
+        l2_two_blocks = [
+            0xd2af400a,  # mov  x10, #0x7a000000
+            0xd280c0ab,  # mov  x11, #0x605
+            0xf2af400b,  # movk x11, #0x7a00, lsl #16
+            0xf2e00c0b,  # movk x11, #0x60, lsl #48
+            0xd280c0ac,  # mov  x12, #0x605
+            0xf2af800c,  # movk x12, #0x7c00, lsl #16
+            0xf2e00c0c,  # movk x12, #0x60, lsl #48
+            0x9140232d,  # add  x13, x25, #0x8, lsl #12 (x25 + 0x8000)
+            0x9107a1ad,  # add  x13, x13, #0x1e8 (index 61 * 8)
+            0xa90031ab,  # stp  x11, x12, [x13] (stores both entries 61 and 62!)
+            0xd5033b9f,  # dsb  ish
+            0xd503201f,  # nop
+            0xd503201f,  # nop
+            0xd503201f,  # nop
+        ]
+        for i, w in enumerate(l2_two_blocks):
+            struct.pack_into('<I', buf, off_sfc + 0x24c + i * 4, w)
+
+    # 3) _early_fb pointer in __DATA
+    for s in m['segs']:
+        if s['name'] == '__DATA':
+            early_fb_va = 0xfffffe0007b616d8
+            if s['vmaddr'] <= early_fb_va < s['vmaddr'] + s['filesize']:
+                early_fb_off = s['fileoff'] + (early_fb_va - s['vmaddr'])
+                cur_val, = struct.unpack_from('<Q', buf, early_fb_off)
+                if cur_val == 0x9c000000:
+                    struct.pack_into('<Q', buf, early_fb_off, fb)
+
+    # 4) sweet_early_map_final in __TEXT_EXEC
+    # Rosemary framebuffer 0x7bd20000 straddles TWO 32-MB L2 blocks:
+    # Block 61 (0x7a000000): covers rows 0..690
+    # Block 62 (0x7c000000): covers rows 691..2400 (including bottom green progress bar at y=2368)
+    # Map both blocks directly into TTBR1 L2 table:
+    # [x0, #0x8]: Block 61 (SWEET_EARLY_FB_VA = 0xfffffe0002000000)
+    # [x0, #0x10]: Block 62 (0xfffffe0004000000)
+    for s in m['segs']:
+        if s['name'] == '__TEXT_EXEC':
+            map_final_va = 0xfffffe0007483c90
+            if s['vmaddr'] <= map_final_va < s['vmaddr'] + s['filesize']:
+                map_final_off = s['fileoff'] + (map_final_va - s['vmaddr'])
+                w_check, = struct.unpack_from('<I', buf, map_final_off + 8)  # 0xfffffe0007483c98: mov x8, #0x605
+                if w_check == 0xd280c0a8:
+                    b1_imm = (fb_block >> 16) & 0xffff
+                    b2_imm = ((fb_block + 0x02000000) >> 16) & 0xffff
+                    map_final_two_blocks = [
+                        0xd280c0a8,  # mov  x8, #0x605
+                        0xf2a00008 | (b1_imm << 5),  # movk x8, #0x7a00, lsl #16
+                        0xf2e00c08,  # movk x8, #0x60, lsl #48
+                        0xaa0803e9,  # mov  x9, x8
+                        0xf2a00009 | (b2_imm << 5),  # movk x9, #0x7c00, lsl #16
+                        0xa900a408,  # stp  x8, x9, [x0, #0x8]
+                        0xd5033a9f,  # dsb  ishst
+                    ]
+                    for i, w in enumerate(map_final_two_blocks):
+                        struct.pack_into('<I', buf, map_final_off + i * 4, w)
+
+    # 5) sweet_early_relocate argument at arm_vm_init: 0xfffffe0007483dd8
+    for s in m['segs']:
+        if s['name'] == '__TEXT_EXEC':
+            reloc_arg_va = 0xfffffe0007483dd8
+            if s['vmaddr'] <= reloc_arg_va < s['vmaddr'] + s['filesize']:
+                reloc_arg_off = s['fileoff'] + (reloc_arg_va - s['vmaddr'])
+                w_reloc, = struct.unpack_from('<I', buf, reloc_arg_off)
+                if w_reloc == 0xF2A04000:
+                    imm16 = (0x02000000 + (fb & 0x01FFFFFF)) >> 16
+                    struct.pack_into('<I', buf, reloc_arg_off, 0xF2A00000 | ((imm16 & 0xFFFF) << 5))
+
+    # 6) sweet_early console stride retargeting (4320 -> 4352, stride_pixels = 1088)
+    stride_pixels = stride // 4
+    if stride_pixels != 1080:
+        row32 = stride_pixels * 32
+        step2 = stride_pixels * 2
+        stride_sites = [
+            (0xfffffe0007484d24, 0x5290e00b, 0x5280000b | ((row32 & 0xffff) << 5)),
+            (0xfffffe0007484d4c, 0x1110e14a, 0x1100000a | ((stride_pixels & 0xfff) << 10) | (10 << 5)),
+            (0xfffffe0007484ddc, 0x5280870b, 0x5280000b | ((stride_pixels & 0xffff) << 5)),
+            (0xfffffe0007484de0, 0x5290e00d, 0x5280000d | ((row32 & 0xffff) << 5)),
+            (0xfffffe0007484e14, 0x1110e14a, 0x1100000a | ((stride_pixels & 0xfff) << 10) | (10 << 5)),
+            (0xfffffe0007484e40, 0x5280870d, 0x5280000d | ((stride_pixels & 0xffff) << 5)),
+            (0xfffffe0007484ef0, 0x1110e18e, 0x1100000e | ((stride_pixels & 0xfff) << 10) | (12 << 5)),
+            (0xfffffe0007484f9c, 0x1121c18c, 0x1100000c | ((step2 & 0xfff) << 10) | (12 << 5)),
+            (0xfffffe0007485028, 0x9110e1ad, 0x9100000d | ((stride_pixels & 0xfff) << 10) | (13 << 5)),
+            (0xfffffe0007485148, 0x5290e00c, 0x5280000c | ((row32 & 0xffff) << 5)),
+            (0xfffffe0007485170, 0x1110e18c, 0x1100000c | ((stride_pixels & 0xfff) << 10) | (12 << 5)),
+            (0xfffffe00074851b8, 0x5280870a, 0x5280000a | ((stride_pixels & 0xffff) << 5)),
+            (0xfffffe00074851bc, 0x5290e00c, 0x5280000c | ((row32 & 0xffff) << 5)),
+            (0xfffffe00074851e4, 0x1110e129, 0x11000009 | ((stride_pixels & 0xfff) << 10) | (9 << 5)),
+            (0xfffffe0007485344, 0x5290e00c, 0x5280000c | ((row32 & 0xffff) << 5)),
+        ]
+        for s in m['segs']:
+            if s['name'] == '__TEXT_EXEC':
+                for va, want_w, new_w in stride_sites:
+                    if s['vmaddr'] <= va < s['vmaddr'] + s['filesize']:
+                        off = s['fileoff'] + (va - s['vmaddr'])
+                        w, = struct.unpack_from('<I', buf, off)
+                        if w == want_w:
+                            struct.pack_into('<I', buf, off, new_w)
+
+    # 6b) Rosemary UFS LUN 2 patch (sweet_ufs root on LUN 2 instead of LUN 0)
+    for s in m['segs']:
+        if s['name'] == '__TEXT_EXEC':
+            for va, want_w, new_w in [
+                (0xfffffe00074e7104, 0xd503201f, 0x52800056),  # nop -> mov w22, #2
+                (0xfffffe00074e71ac, 0x390062bf, 0x390062b6),  # strb wzr, [x21, #0x18] -> strb w22, [x21, #0x18]
+                # 6c) Console un-mute (prevent XNU from muting console output to display)
+                (0xfffffe000745aec0, 0x34000068, 0x14000003),  # cbz w8 (sweet_console_muted) -> b +12 (never mute)
+                (0xfffffe000745aed8, 0x350004e8, 0xd503201f),  # cbnz w8 (_disableConsoleOutput) in _cnputs -> nop
+                (0xfffffe000745f99c, 0xb9075d09, 0xd503201f),  # str w9 (_disableConsoleOutput = 1) in _gc_enable -> nop
+                (0xfffffe0007a7ae74, 0x35000588, 0xd503201f),  # cbnz w8 (_disable_kprintf_output) in _kprintf -> nop
+                # 6d) Bypass 30-second waitForMatchingService timeout in IOFindBSDRoot
+                (0xfffffe0007a40d84, 0xd2958001, 0xd2800001),  # mov x1, #0xac00 -> mov x1, #0 (0s timeout)
+                (0xfffffe0007a40d88, 0xf2bf8461, 0xd503201f),  # movk x1, #0xfc23 -> nop
+                (0xfffffe0007a40d8c, 0xf2c000c1, 0xd503201f),  # movk x1, #0x6 -> nop
+                # 6e) Bypass dlil_init msleep thread wait loop (prevents single-CPU deadlock)
+                (0xfffffe0007576284, 0x340002a8, 0x14000015),  # cbz w8 -> b 0xfffffe00075762d8
+                # 6f) Bypass 30-second waitForService("IORTC") in IOKitInitializeTime
+                (0xfffffe00079abf90, 0x94005459, 0xd503201f),  # bl waitForService -> nop
+                # 6g) Bypass infinite wait in core_analytics_family_match
+                (0xfffffe000797dd0c, 0x92800001, 0xd2800001),  # mov x1, #-1 -> mov x1, #0
+                # 6h) Bypass skmem_sysctl_init write fault
+                (0xfffffe0007652548, 0xa9bf7bfd, 0xd65f03c0),  # stp x29, x30, ... -> ret
+                # 6i) Bypass cs_system_enforcement (trust cache & range code signing in shared region)
+                (0xfffffe000777b3f4, 0xf0ffd508, 0x52800000),  # adrp x8, ... -> mov w0, #0
+                (0xfffffe000777b3f8, 0xb9479108, 0xd65f03c0),  # ldr w8, ...  -> ret
+                # 6j) Bypass shared_region uid != 0 check (dyld_shared_cache_arm64 owned by uid 99)
+                (0xfffffe0007899738, 0x35004208, 0x1400000e),  # cbnz w8, err -> b 0xfffffe0007899770
+                # 6k) Bypass csr_check in shared_region setup
+                (0xfffffe0007899744, 0x34000160, 0x1400000b),  # cbz w0, ok   -> b 0xfffffe0007899770
+                # 6l) Disable PEHaltRestart (prevent PSCI / SoC reset)
+                (0xfffffe00079fbd7c, 0x52800001, 0xd65f03c0),  # mov w1, #0   -> ret
+                # 6m) Disable reboot_kernel (prevent shutdown of userland / halt_all_cpus)
+                (0xfffffe0007808044, 0xd10183ff, 0x52800000),  # sub sp, ...  -> mov w0, #0
+                (0xfffffe0007808048, 0xa90167fa, 0xd65f03c0),  # stp x26, ... -> ret
+                # 6n) Disable reboot syscall (prevent daemons/launchd from requesting reboot)
+                (0xfffffe00078283d8, 0xd10103ff, 0x52800000),  # sub sp, ...  -> mov w0, #0
+                (0xfffffe00078283dc, 0xa90157f6, 0xd65f03c0),  # stp x22, ... -> ret
+                # 6o) Disable display fade-out in vsync (prevent screen from dimming to black)
+                (0xfffffe0007a69218, 0x3955a288, 0x52800008),  # ldrb w8, ... -> mov w8, #0
+                # 6p) Force fPowerOff = false in RequestPowerChange (never turn off panel)
+                (0xfffffe0007a69bfc, 0x3915a117, 0x3915a11f),  # strb w23, ... -> strb wzr, ...
+                # 6q) Disable Qualcomm sweet_touch_init (handled by rosemary_input)
+                (0xfffffe00074e9168, 0xd10103ff, 0xd65f03c0),  # sub sp, ...  -> ret
+            ]:
+                if s['vmaddr'] <= va < s['vmaddr'] + s['filesize']:
+                    off = s['fileoff'] + (va - s['vmaddr'])
+                    w, = struct.unpack_from('<I', buf, off)
+                    if w == want_w:
+                        struct.pack_into('<I', buf, off, new_w)
+
+    # 6r) Inject MediaTek rosemary_input driver at _sweet_keys_init (0xfffffe00074e8860)
+    input_bin_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'rosemary_input.bin')
+    if os.path.exists(input_bin_path):
+        input_code = open(input_bin_path, 'rb').read()
+        target_va = 0xfffffe00074e8860
+        for s in m['segs']:
+            if s['name'] == '__TEXT_EXEC':
+                if s['vmaddr'] <= target_va < s['vmaddr'] + s['filesize']:
+                    off = s['fileoff'] + (target_va - s['vmaddr'])
+                    buf[off:off + len(input_code)] = input_code
+                    print(f"Injected rosemary_input ({len(input_code)} bytes) at VA {hex(target_va)} / off {hex(off)}")
+
+    # 7) Early boot thread / percpu / timebase NULL safety:
+    # Before thread bootstrap (Stage 4), TPIDR_EL1 is NULL.
+    # Any access to per-CPU data, CPU number, preemption level, or timebase
+    # dereferences [NULL + offset] and causes a Data Abort (esr 0x96000006).
+    # Patch these functions so they safely return 0/timer when TPIDR_EL1 is 0.
+    tpidr_patches = [
+        # _current_percpu_base: return 0 if TPIDR_EL1 == 0
+        (0xfffffe0007480040, [
+            0xd2800000,  # mov  x0, #0
+            0xd538d088,  # mrs  x8, TPIDR_EL1
+            0xb4000068,  # cbz  x8, +12 (to ret)
+            0xf9411100,  # ldr  x0, [x8, #0x220]
+            0xd65f03c0,  # ret
+            0xd65f03c0,  # ret
+        ]),
+        # _cpu_number: return 0 if TPIDR_EL1 == 0 or CpuDatap == 0
+        (0xfffffe0007480524, [
+            0x52800000,  # mov   w0, #0
+            0xd538d088,  # mrs   x8, TPIDR_EL1
+            0xb4000088,  # cbz   x8, +16 (to ret)
+            0xf9411508,  # ldr   x8, [x8, #0x228]
+            0xb4000048,  # cbz   x8, +8 (to ret)
+            0x79c00100,  # ldrsh w0, [x8]
+            0xd65f03c0,  # ret
+        ]),
+        # _cpu_has_SIGPdebug_pending: return 0 if TPIDR_EL1 == 0
+        (0xfffffe0007480020, [
+            0x52800000,  # mov   w0, #0
+            0xd538d088,  # mrs   x8, TPIDR_EL1
+            0xb40000a8,  # cbz   x8, +20 (to ret)
+            0xf9411508,  # ldr   x8, [x8, #0x228]
+            0xb4000068,  # cbz   x8, +12 (to ret)
+            0xb9404908,  # ldr   w8, [x8, #0x48]
+            0x53041100,  # ubfx  w0, w8, #4, #1
+            0xd65f03c0,  # ret
+        ]),
+        # _get_preemption_level: return 0 if TPIDR_EL1 == 0
+        (0xfffffe0007486a40, [
+            0xd538d080,  # mrs   x0, TPIDR_EL1
+            0xb4000040,  # cbz   x0, +8 (to ret)
+            0xb9423000,  # ldr   w0, [x0, #0x230]
+            0xd65f03c0,  # ret
+        ]),
+        # _ml_get_timebase: direct CNTVCT_EL0 read
+        (0xfffffe00074910ec, [
+            0xd53be040,  # mrs   x0, CNTVCT_EL0
+            0xd65f03c0,  # ret
+        ]),
+        # _ml_get_speculative_timebase: direct CNTVCT_EL0 read
+        (0xfffffe000749114c, [
+            0xd53be040,  # mrs   x0, CNTVCT_EL0
+            0xd65f03c0,  # ret
+        ]),
+        # __disable_preemption: no-op if TPIDR_EL1 == 0
+        (0xfffffe0007486998, [
+            0xd538d088,  # mrs  x8, TPIDR_EL1
+            0xb4000088,  # cbz  x8, +16 (to ret)
+            0xb9423109,  # ldr  w9, [x8, #0x230]
+            0x1100052a,  # add  w10, w9, #0x1
+            0xb902310a,  # str  w10, [x8, #0x230]
+            0xd65f03c0,  # ret
+        ]),
+        # __enable_preemption: no-op if TPIDR_EL1 == 0
+        (0xfffffe00074869e0, [
+            0xd538d088,  # mrs  x8, TPIDR_EL1
+            0xb40000a8,  # cbz  x8, +20 (to ret)
+            0xb9423109,  # ldr  w9, [x8, #0x230]
+            0x34000069,  # cbz  w9, +12 (to ret)
+            0x51000529,  # sub  w9, w9, #0x1
+            0xb9023109,  # str  w9, [x8, #0x230]
+            0xd65f03c0,  # ret
+        ]),
+    ]
+    for s in m['segs']:
+        if s['name'] == '__TEXT_EXEC':
+            # Disable iotrace
+            for va in [0xfffffe00074864b4, 0xfffffe0007345c50]:
+                if s['vmaddr'] <= va < s['vmaddr'] + s['filesize']:
+                    off = s['fileoff'] + (va - s['vmaddr'])
+                    w, = struct.unpack_from('<I', buf, off)
+                    if w == 0xa9ba6ffc:
+                        struct.pack_into('<I', buf, off, 0xd65f03c0)  # ret
+            # Apply TPIDR_EL1 safety patches
+            for va, words in tpidr_patches:
+                if s['vmaddr'] <= va < s['vmaddr'] + s['filesize']:
+                    off = s['fileoff'] + (va - s['vmaddr'])
+                    for i, w in enumerate(words):
+                        struct.pack_into('<I', buf, off + i * 4, w)
+
     return dict(entry=hex(entry), target=hex(sfc), fileoff=hex(off_sfc),
                 fb=hex(fb), stride=stride)
 
@@ -211,9 +471,10 @@ def traparm_patch(buf, m):
     fault goes to the kernel's (still-unmapped, MMU-off) vector table and
     wedges silently — which is exactly the v30-v37 death shape. Replacing
     the msr with `movz x9,#0x42` (no restore) leaves the shim's VBAR armed
-    for the whole real path: any later fault is now recorded as stage 0x1B
-    with the exact ELR/ESR/FAR — the wall's PC names itself. x9 is
-    caller-saved and doubles as the stamp."""
+    for the MMU-off path.
+    NOTE: sfc+0x33C (msr vbar_el1,x0 before MMU enable) is left intact so
+    that before the MMU turns on, VBAR_EL1 is switched to the kernel's
+    valid virtual vector table."""
     entry = m['entry']
     seg = next(s for s in m['segs'] if s['vmaddr'] <= entry < s['vmaddr'] + s['filesize'])
     off = seg['fileoff'] + (entry - seg['vmaddr'])
@@ -224,21 +485,8 @@ def traparm_patch(buf, m):
     want, = struct.unpack_from('<I', buf, off_site)
     assert want == 0xD518C000, f'v38 traparm site mismatch: {want:#010x} != 0xD518C000 (msr VBAR_EL1,x0)'
     struct.pack_into('<I', buf, off_site, 0xD2800849)		# movz x9, #0x42
-    # v42: keep the shim's trap armed PAST the kernel's second VBAR install
-    # (_start's tail, sfc+0x33C, msr vbar_el1,x0 before the MMU enable). From
-    # that msr the kernel owns its own vectors, so the v38 arm went blind
-    # exactly where the wall now lives (PT stores, tcr/ttbr/mair, sctlr MMU
-    # on, bl clean-helper). QEMU boots this whole path (SWEET EARLY 1-20),
-    # so any fault here is hardware-specific — and with the shim's VBAR it
-    # is recorded as stage 0x1B with the exact ELR/ESR/FAR.
-    off_t2 = seg['fileoff'] + (sfc - seg['vmaddr']) + 0x33C
-    want2, = struct.unpack_from('<I', buf, off_t2)
-    assert want2 == 0xD518C000, f'v42 traparm2 site mismatch: {want2:#010x} != 0xD518C000 (msr vbar_el1,x0)'
-    struct.pack_into('<I', buf, off_t2, 0xD2800849)		# movz x9, #0x42
     return dict(entry=hex(entry), sfc=hex(sfc), fileoff=hex(off_site),
-                was='msr VBAR_EL1,x0', now='movz x9,#0x42',
-                t2fileoff=hex(off_t2), t2was='msr vbar_el1,x0 (sfc+0x33C)',
-                t2now='movz x9,#0x42')
+                was='msr VBAR_EL1,x0', now='movz x9,#0x42')
 
 
 def zero_band_patch(buf, m):
