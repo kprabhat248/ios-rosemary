@@ -200,60 +200,39 @@ static void mt6360_write_reg(volatile uint32_t *i2c5, uint8_t slave_addr, uint16
     i2c5[0x0c / 4] = 0x1f;
 }
 
-/* Helper: FocalTech FT5452 touch read (Repeated Start + Standard fallback) */
+/* Helper: FocalTech FT5452 touch read via standard 2-step write-then-read */
 static int fts_read_touch(volatile uint32_t *i2c0, uint8_t *out_buf, uint8_t start_reg, int len)
 {
     if (!i2c0 || len < 6) return 0;
 
-    /* Method 1: Hardware I2C_MASTER_WRRD (Repeated Start) */
+    /* Step 1: Write register address */
     i2c0[0x38 / 4] = 1;    /* FIFO clear */
     i2c0[0x0c / 4] = 0x1f; /* Clear status */
-    i2c0[0x10 / 4] = 0x32; /* CONTROL: DIR_CHANGE (0x10) | RS (0x02) | ACKERR_DET (0x20) */
+    i2c0[0x10 / 4] = 0x20; /* ACKERR_DET */
     i2c0[0x04 / 4] = (FTS_SLAVE_ADDR << 1);
-    i2c0[0x14 / 4] = 1u | ((uint32_t)len << 8); /* Write 1 byte (start_reg), read len bytes */
-    i2c0[0x18 / 4] = 2;                         /* Transac len = 2 */
+    i2c0[0x14 / 4] = 1;    /* 1 byte */
+    i2c0[0x18 / 4] = 1;    /* 1 transfer */
     i2c0[0x00 / 4] = start_reg;
-    i2c0[0x24 / 4] = 1;                         /* START */
+    i2c0[0x24 / 4] = 1;    /* START */
 
     int ok = 0;
-    for (int w = 0; w < 2000; w++) {
+    for (int w = 0; w < 1000; w++) {
         uint32_t st = i2c0[0x0c / 4];
         if (st & 1) { ok = 1; break; } /* TRANSAC_COMP */
         if (st & 2) { break; }         /* ACKERR */
     }
     i2c0[0x0c / 4] = 0x1f;
+    if (!ok) return 0;
 
-    if (ok) {
-        for (int k = 0; k < len; k++) {
-            out_buf[k] = (uint8_t)(i2c0[0x00 / 4] & 0xff);
-        }
-        return 1;
-    }
-
-    /* Method 2: Standard 2-Step Write then Read */
-    i2c0[0x38 / 4] = 1;
-    i2c0[0x0c / 4] = 0x1f;
-    i2c0[0x10 / 4] = 0x20; /* ACKERR_DET */
-    i2c0[0x04 / 4] = (FTS_SLAVE_ADDR << 1);
-    i2c0[0x14 / 4] = 1;
-    i2c0[0x18 / 4] = 1;
-    i2c0[0x00 / 4] = start_reg;
-    i2c0[0x24 / 4] = 1;
-    for (int w = 0; w < 1000; w++) {
-        if (i2c0[0x0c / 4] & 3) break;
-    }
-    if (i2c0[0x0c / 4] & 2) {
-        i2c0[0x0c / 4] = 0x1f;
-        return 0; /* Device NACKed */
-    }
-    i2c0[0x0c / 4] = 0x1f;
-
+    /* Step 2: Read data bytes */
     i2c0[0x38 / 4] = 1;
     i2c0[0x10 / 4] = 0x20;
-    i2c0[0x04 / 4] = (FTS_SLAVE_ADDR << 1) | 1;
+    i2c0[0x04 / 4] = (FTS_SLAVE_ADDR << 1) | 1; /* Read */
     i2c0[0x14 / 4] = len;
     i2c0[0x18 / 4] = 1;
-    i2c0[0x24 / 4] = 1;
+    i2c0[0x24 / 4] = 1;    /* START */
+
+    ok = 0;
     for (int w = 0; w < 1000; w++) {
         uint32_t st = i2c0[0x0c / 4];
         if (st & 1) { ok = 1; break; }
@@ -311,10 +290,11 @@ static void input_thread(void *arg, int result)
     /* Wait 5s for backboardd & IOHIDEventServiceUserClient to open services */
     sys_IOSleep(5000);
 
-    /* 1. Un-gate all I2C & peripheral clocks in INFRACFG_AO */
+    /* 1. Un-gate all I2C, DMA & peripheral clocks in INFRACFG_AO */
     volatile uint32_t *infra = (volatile uint32_t *)sys_ml_io_map(INFRACFG_AO_PHYS_BASE, 0x1000);
     if (infra) {
-        infra[0x88 / 4] = 0x0001ffff; /* INFRA_PDN_CLR0: enable I2C & APB clocks */
+        infra[0x88 / 4] = 0xffffffff; /* INFRA_PDN_CLR0: enable I2C & APB clocks */
+        infra[0x8c / 4] = 0xffffffff; /* INFRA_PDN_CLR1: enable DMA & peripheral clocks */
     }
 
     /* 2. Map Keypad, PWRAP, and I2C controllers */
@@ -346,7 +326,7 @@ static void input_thread(void *arg, int result)
         i2c5[0x20 / 4] = 0x0114;
     }
 
-    /* 4. Touch GPIO Configuration (GPIO @ 0x10005000) */
+    /* 4. Touch & I2C GPIO Configuration (GPIO @ 0x10005000) */
     volatile uint32_t *gpio = (volatile uint32_t *)sys_ml_io_map(GPIO_PHYS_BASE, 0x1000);
     if (gpio) {
         /* Set GPIO 2 (Touch Reset) to GPIO mode (mode 0, bits 8..11 of MODE0 @ 0x300) */
@@ -359,12 +339,24 @@ static void input_thread(void *arg, int result)
         /* Set GPIO 1 direction to INPUT (bit 1 of DIR0 @ 0x000 = 0) */
         gpio[0x000 / 4] &= ~(1u << 1);
 
+        /* Configure I2C0 pins: GPIO 51 (SCL0) & GPIO 52 (SDA0) -> Mode 1 in MODE6 (0x360) */
+        gpio[0x360 / 4] = (gpio[0x360 / 4] & ~(0xFFu << 12)) | (0x11u << 12);
+
+        /* Configure I2C5 pins: GPIO 28 (SCL5) & GPIO 29 (SDA5) -> Mode 1 in MODE3 (0x330) */
+        gpio[0x330 / 4] = (gpio[0x330 / 4] & ~(0xFFu << 16)) | (0x11u << 16);
+
         /* Pull Reset LOW */
         gpio[0x100 / 4] &= ~(1u << 2);
         sys_IOSleep(25);
         /* Pull Reset HIGH (release reset) */
         gpio[0x100 / 4] |= (1u << 2);
         sys_IOSleep(50);
+    }
+
+    /* Configure I2C0 internal pull-ups in iocfg_rt (@ 0x11ea0000) */
+    volatile uint32_t *iocfg_rt = (volatile uint32_t *)sys_ml_io_map(0x11ea0000UL, 0x1000);
+    if (iocfg_rt) {
+        iocfg_rt[0xa0 / 4] |= 0x3;
     }
 
     /* 5. Power ON MT6360 LDO2 (VTP touch power, 2.8V) via I2C5 */
@@ -401,27 +393,20 @@ static void input_thread(void *arg, int result)
             uint32_t cur_m1 = kpd[0x04 / 4] & 0xffff; /* KP_MEM1 */
             uint32_t cur_m2 = kpd[0x08 / 4] & 0xffff; /* KP_MEM2 */
 
-            /* Volume Down: bit 0 of KP_MEM1 [CONFIRMED WORKING] */
+            /* Volume Down: Key 0 = bit 0 of KP_MEM1 [CONFIRMED WORKING] */
             if (!(cur_m1 & (1u << 0))) cur_vdown_down = 1;
 
-            /* Power from KPD matrix: bit 8 of KP_MEM1 */
+            /* Power from KPD matrix: Key 8 = bit 8 of KP_MEM1 */
             if (!(cur_m1 & (1u << 8))) cur_power_down = 1;
 
-            /* Volume Up from KPD matrix: bit 1 of KP_MEM2 or bit 0, 2, or MEM1 bit 1 */
-            if (!(cur_m2 & (1u << 1)) || !(cur_m2 & (1u << 0)) ||
-                !(cur_m2 & (1u << 2)) || !(cur_m1 & (1u << 1))) {
-                cur_volup_down = 1;
-            }
+            /* Volume Up from KPD matrix: Key 17 = bit 1 of KP_MEM2 */
+            if (!(cur_m2 & (1u << 1))) cur_volup_down = 1;
         }
 
-        /* B) Check MT6359 PMIC via PWRAP (@ 0x1000d000) */
+        /* B) Check MT6359 PMIC via PWRAP (@ 0x1000d000) fallback */
         if (pwrap) {
             uint32_t topstatus = 0;
-            if (pwrap_read_reg(pwrap, 0x2a, &topstatus)) {
-                /* In MT6359_TOPSTATUS (0x2a):
-                 * Bit 1 (0x02) = Power key (active-low: 0 = pressed)
-                 * Bit 2 (0x04) = Home / Volume Up key (active-low: 0 = pressed)
-                 */
+            if (pwrap_read_reg(pwrap, 0x2a, &topstatus) && topstatus != 0 && topstatus != 0xffff) {
                 if (!(topstatus & (1u << 1))) cur_power_down = 1;
                 if (!(topstatus & (1u << 2))) cur_volup_down = 1;
             }
