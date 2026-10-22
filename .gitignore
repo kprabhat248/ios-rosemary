@@ -8,3 +8,8 @@ shim/out/
 xnu/out/
 xnu/out-*/
 __pycache__/
+
+# metal-compiler build outputs
+metal-compiler/air2nir/target/
+metal-compiler/bifrost/mesa/
+metal-compiler/air2spirv/metal2vulkan/

@@ -1,0 +1,9 @@
+// Tri test: compute kernel @function + vertex/fragment
+struct VSOut { float4 pos [[position]]; float2 uv; };
+vertex VSOut vs_main(uint vid[[vertex_id]], const device float3 *verts, const device float2 *uvs) {
+    VSOut o; o.pos = float4(verts[vid], 1.0); o.uv = uvs[vid]; return o;
+};
+struct FSIn { float4 pos [[position]]; float2 uv; };
+fragment float4 fs_main(FSIn in, texture2d<float> tex, sampler s) {
+    return tex.sample(s, in.uv);
+};
