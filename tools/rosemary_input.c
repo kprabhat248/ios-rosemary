@@ -1,20 +1,19 @@
 /*
- * rosemary_input.c — MediaTek MT6785 Pure Input Subsystem (v9)
+ * rosemary_input.c — MediaTek MT6785 Pure Input Subsystem (v10)
  *
  * Implements:
  * 1. Buttons: Volume Down, Volume Up, and Power:
  *    - Volume Down: AP KPD (@ 0x10010000) KP_MEM1 bit 0 -> sweet_hid_key(2, down) [VERIFIED WORKING!]
  *    - Power:       PMIC MT6359 TOPSTATUS (0x2a) bit 1 (active low) + KPD KP_MEM1 bit 8 -> sweet_hid_key(0, down)
  *    - Volume Up:   PMIC MT6359 TOPSTATUS (0x2a) bit 2 (active low) + KPD KP_MEM2 bits -> sweet_hid_key(1, down)
- *    - MT6359 PMIC accessed via PWRAP (@ 0x1000d000) WACS2 channel (0x04/0x9C/0xA0/0xC20/0xC24/0xC28).
- *    - State-transition tracking: reports both down and up events immediately.
+ *    - MT6359 PMIC accessed via PWRAP (@ 0x1000d000) WACS2 channel.
  *
  * 2. Touch Screen Hardware Initialization (MT6785 / Redmi Note 10S):
  *    - INFRACFG_AO (@ 0x10001000): un-gates all I2C clocks (0x88 = 0x0001ffff).
  *    - GPIO (@ 0x10005000):
  *      - Configures GPIO 2 (Touch Reset) as OUTPUT.
  *      - Configures GPIO 1 (Touch IRQ) as INPUT.
- *      - Toggles hardware reset (LOW 25ms -> HIGH 100ms) like focaltech_core.c.
+ *      - Toggles hardware reset (LOW 25ms -> HIGH 50ms) like focaltech_core.c.
  *    - MT6360 SubPMIC (@ I2C5 0x11016000):
  *      - Powers ON LDO2 (VTP touch power, 2.8V) at slave 0x64 (MT6360_LDO_SLAVEID) & 0x34.
  *      - Writes 0x0211 = 0x40 (enable), 0x0215 = 0x90 (2.8V), 0x0211 = 0x44 (forced ON).
@@ -23,28 +22,16 @@
  *      - Polls FocalTech FT5452 (@ 0x38) via Repeated Start + 2-step write/read.
  *      - Fallback: Goodix GT9885 (@ 0x5d).
  *
- * 3. One-Shot Lock Screen Unlock:
- *    - Fires once at 8s post-boot to transition CoverSheet to Home Screen.
+ * 3. Bulletproof Calling Convention:
+ *    - Uses direct inline assembly for all kernel syscalls/functions (IOSleep, sweet_hid_key,
+ *      sweet_hid_touch, ml_io_map) to completely prevent register spills, clobbering, or
+ *      instruction fetch aborts.
  */
 
 typedef unsigned char uint8_t;
 typedef unsigned short uint16_t;
 typedef unsigned int uint32_t;
 typedef unsigned long long uint64_t;
-
-typedef void *(*ml_io_map_fn)(uint64_t phys_addr, uint64_t size);
-typedef void (*sweet_hid_key_fn)(int key, int down);
-typedef void (*sweet_hid_touch_fn)(int finger, int down, int x, int y);
-typedef void (*IOSleep_fn)(unsigned int ms);
-typedef int (*kernel_thread_start_fn)(void (*func)(void *, int), void *arg, void **thread);
-typedef void (*thread_deallocate_fn)(void *thread);
-
-#define ML_IO_MAP_ADDR            0xfffffe0007490300UL
-#define SWEET_HID_KEY_ADDR        0xfffffe0007a6d06cUL
-#define SWEET_HID_TOUCH_ADDR      0xfffffe0007a6d158UL
-#define IOSLEEP_ADDR              0xfffffe00079aaed4UL
-#define KERNEL_THREAD_START_ADDR  0xfffffe00073794d0UL
-#define THREAD_DEALLOCATE_ADDR    0xfffffe0007377824UL
 
 #define INFRACFG_AO_PHYS_BASE     0x10001000UL
 #define GPIO_PHYS_BASE            0x10005000UL
@@ -57,6 +44,78 @@ typedef void (*thread_deallocate_fn)(void *thread);
 #define GOODIX_SLAVE_ADDR         0x5d
 #define MT6360_LDO_SLAVE_ADDR     0x64
 #define MT6360_PMU_SLAVE_ADDR     0x34
+
+/* Direct Assembly Kernel Invokers (Never clobbered by compiler register allocation) */
+
+static inline void sys_IOSleep(unsigned int ms)
+{
+    register uint64_t x0 __asm__("x0") = (uint64_t)ms;
+    __asm__ volatile (
+        "movz x8, #0xaed4\n"
+        "movk x8, #0x079a, lsl #16\n"
+        "movk x8, #0xfe00, lsl #32\n"
+        "movk x8, #0xffff, lsl #48\n"
+        "blr x8\n"
+        : "+r"(x0)
+        :
+        : "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10",
+          "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x30", "memory"
+    );
+}
+
+static inline void sys_sweet_hid_key(int key, int down)
+{
+    register uint64_t x0 __asm__("x0") = (uint64_t)key;
+    register uint64_t x1 __asm__("x1") = (uint64_t)down;
+    __asm__ volatile (
+        "movz x8, #0xd06c\n"
+        "movk x8, #0x07a6, lsl #16\n"
+        "movk x8, #0xfe00, lsl #32\n"
+        "movk x8, #0xffff, lsl #48\n"
+        "blr x8\n"
+        : "+r"(x0), "+r"(x1)
+        :
+        : "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10",
+          "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x30", "memory"
+    );
+}
+
+static inline void sys_sweet_hid_touch(int finger, int down, int x, int y)
+{
+    register uint64_t x0 __asm__("x0") = (uint64_t)finger;
+    register uint64_t x1 __asm__("x1") = (uint64_t)down;
+    register uint64_t x2 __asm__("x2") = (uint64_t)x;
+    register uint64_t x3 __asm__("x3") = (uint64_t)y;
+    __asm__ volatile (
+        "movz x8, #0xd158\n"
+        "movk x8, #0x07a6, lsl #16\n"
+        "movk x8, #0xfe00, lsl #32\n"
+        "movk x8, #0xffff, lsl #48\n"
+        "blr x8\n"
+        : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+        :
+        : "x4", "x5", "x6", "x7", "x8", "x9", "x10",
+          "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x30", "memory"
+    );
+}
+
+static inline void *sys_ml_io_map(uint64_t phys_addr, uint64_t size)
+{
+    register uint64_t x0 __asm__("x0") = phys_addr;
+    register uint64_t x1 __asm__("x1") = size;
+    __asm__ volatile (
+        "movz x8, #0x0300\n"
+        "movk x8, #0x0749, lsl #16\n"
+        "movk x8, #0xfe00, lsl #32\n"
+        "movk x8, #0xffff, lsl #48\n"
+        "blr x8\n"
+        : "+r"(x0), "+r"(x1)
+        :
+        : "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10",
+          "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x30", "memory"
+    );
+    return (void *)x0;
+}
 
 /* Helper: Read MT6359 PMIC register via PWRAP WACS2 */
 static int pwrap_read_reg(volatile uint32_t *pwrap, uint32_t adr, uint32_t *out_val)
@@ -212,36 +271,36 @@ static int fts_read_touch(volatile uint32_t *i2c0, uint8_t *out_buf, uint8_t sta
     return 0;
 }
 
-static void do_initial_unlock(sweet_hid_touch_fn p_touch, sweet_hid_key_fn p_key, IOSleep_fn p_sleep)
+static void do_initial_unlock(void)
 {
     /* Send Home/Menu key event */
-    p_key(3, 1);
-    p_sleep(60);
-    p_key(3, 0);
-    p_sleep(60);
+    sys_sweet_hid_key(3, 1);
+    sys_IOSleep(60);
+    sys_sweet_hid_key(3, 0);
+    sys_IOSleep(60);
 
     /* Wake tap */
-    p_touch(0, 1, 540, 1200);
-    p_sleep(40);
-    p_touch(0, 0, 540, 1200);
-    p_sleep(80);
+    sys_sweet_hid_touch(0, 1, 540, 1200);
+    sys_IOSleep(40);
+    sys_sweet_hid_touch(0, 0, 540, 1200);
+    sys_IOSleep(80);
 
     /* Smooth swipe up from bottom grabber */
-    p_touch(0, 1, 540, 2380);
-    p_sleep(40);
-    p_touch(0, 1, 540, 2150);
-    p_sleep(16);
-    p_touch(0, 1, 540, 1800);
-    p_sleep(16);
-    p_touch(0, 1, 540, 1400);
-    p_sleep(16);
-    p_touch(0, 1, 540, 1000);
-    p_sleep(16);
-    p_touch(0, 1, 540, 600);
-    p_sleep(16);
-    p_touch(0, 1, 540, 250);
-    p_sleep(16);
-    p_touch(0, 0, 540, 250);
+    sys_sweet_hid_touch(0, 1, 540, 2380);
+    sys_IOSleep(40);
+    sys_sweet_hid_touch(0, 1, 540, 2150);
+    sys_IOSleep(16);
+    sys_sweet_hid_touch(0, 1, 540, 1800);
+    sys_IOSleep(16);
+    sys_sweet_hid_touch(0, 1, 540, 1400);
+    sys_IOSleep(16);
+    sys_sweet_hid_touch(0, 1, 540, 1000);
+    sys_IOSleep(16);
+    sys_sweet_hid_touch(0, 1, 540, 600);
+    sys_IOSleep(16);
+    sys_sweet_hid_touch(0, 1, 540, 250);
+    sys_IOSleep(16);
+    sys_sweet_hid_touch(0, 0, 540, 250);
 }
 
 static void input_thread(void *arg, int result)
@@ -249,25 +308,20 @@ static void input_thread(void *arg, int result)
     (void)arg;
     (void)result;
 
-    ml_io_map_fn        p_ml_io_map       = (ml_io_map_fn)ML_IO_MAP_ADDR;
-    sweet_hid_key_fn    p_sweet_hid_key   = (sweet_hid_key_fn)SWEET_HID_KEY_ADDR;
-    sweet_hid_touch_fn  p_sweet_hid_touch = (sweet_hid_touch_fn)SWEET_HID_TOUCH_ADDR;
-    IOSleep_fn          p_IOSleep         = (IOSleep_fn)IOSLEEP_ADDR;
-
     /* Wait 5s for backboardd & IOHIDEventServiceUserClient to open services */
-    p_IOSleep(5000);
+    sys_IOSleep(5000);
 
     /* 1. Un-gate all I2C & peripheral clocks in INFRACFG_AO */
-    volatile uint32_t *infra = (volatile uint32_t *)p_ml_io_map(INFRACFG_AO_PHYS_BASE, 0x1000);
+    volatile uint32_t *infra = (volatile uint32_t *)sys_ml_io_map(INFRACFG_AO_PHYS_BASE, 0x1000);
     if (infra) {
         infra[0x88 / 4] = 0x0001ffff; /* INFRA_PDN_CLR0: enable I2C & APB clocks */
     }
 
     /* 2. Map Keypad, PWRAP, and I2C controllers */
-    volatile uint32_t *kpd   = (volatile uint32_t *)p_ml_io_map(KPD_PHYS_BASE, 0x1000);
-    volatile uint32_t *pwrap = (volatile uint32_t *)p_ml_io_map(PWRAP_PHYS_BASE, 0x1000);
-    volatile uint32_t *i2c0  = (volatile uint32_t *)p_ml_io_map(I2C0_PHYS_BASE, 0x1000);
-    volatile uint32_t *i2c5  = (volatile uint32_t *)p_ml_io_map(I2C5_PHYS_BASE, 0x1000);
+    volatile uint32_t *kpd   = (volatile uint32_t *)sys_ml_io_map(KPD_PHYS_BASE, 0x1000);
+    volatile uint32_t *pwrap = (volatile uint32_t *)sys_ml_io_map(PWRAP_PHYS_BASE, 0x1000);
+    volatile uint32_t *i2c0  = (volatile uint32_t *)sys_ml_io_map(I2C0_PHYS_BASE, 0x1000);
+    volatile uint32_t *i2c5  = (volatile uint32_t *)sys_ml_io_map(I2C5_PHYS_BASE, 0x1000);
 
     /* Enable AP Keypad controller */
     if (kpd) {
@@ -293,7 +347,7 @@ static void input_thread(void *arg, int result)
     }
 
     /* 4. Touch GPIO Configuration (GPIO @ 0x10005000) */
-    volatile uint32_t *gpio = (volatile uint32_t *)p_ml_io_map(GPIO_PHYS_BASE, 0x1000);
+    volatile uint32_t *gpio = (volatile uint32_t *)sys_ml_io_map(GPIO_PHYS_BASE, 0x1000);
     if (gpio) {
         /* Set GPIO 2 (Touch Reset) to GPIO mode (mode 0, bits 8..11 of MODE0 @ 0x300) */
         gpio[0x300 / 4] &= ~(0xFu << 8);
@@ -307,10 +361,10 @@ static void input_thread(void *arg, int result)
 
         /* Pull Reset LOW */
         gpio[0x100 / 4] &= ~(1u << 2);
-        p_IOSleep(25);
+        sys_IOSleep(25);
         /* Pull Reset HIGH (release reset) */
         gpio[0x100 / 4] |= (1u << 2);
-        p_IOSleep(50);
+        sys_IOSleep(50);
     }
 
     /* 5. Power ON MT6360 LDO2 (VTP touch power, 2.8V) via I2C5 */
@@ -324,7 +378,7 @@ static void input_thread(void *arg, int result)
         mt6360_write_reg(i2c5, MT6360_PMU_SLAVE_ADDR, 0x0211, 0x40);
         mt6360_write_reg(i2c5, MT6360_PMU_SLAVE_ADDR, 0x0215, 0x90);
 
-        p_IOSleep(100); /* Allow touch power rail and firmware to boot */
+        sys_IOSleep(100); /* Allow touch power rail and firmware to boot */
     }
 
     int last_vdown_down = 0;
@@ -375,19 +429,19 @@ static void input_thread(void *arg, int result)
 
         /* Dispatch Volume Down changes (key 2) */
         if (cur_vdown_down != last_vdown_down) {
-            p_sweet_hid_key(2, cur_vdown_down);
+            sys_sweet_hid_key(2, cur_vdown_down);
             last_vdown_down = cur_vdown_down;
         }
 
         /* Dispatch Volume Up changes (key 1) */
         if (cur_volup_down != last_volup_down) {
-            p_sweet_hid_key(1, cur_volup_down);
+            sys_sweet_hid_key(1, cur_volup_down);
             last_volup_down = cur_volup_down;
         }
 
         /* Dispatch Power button changes (key 0) */
         if (cur_power_down != last_pwr_down) {
-            p_sweet_hid_key(0, cur_power_down);
+            sys_sweet_hid_key(0, cur_power_down);
             last_pwr_down = cur_power_down;
         }
 
@@ -405,14 +459,14 @@ static void input_thread(void *arg, int result)
                     int event = (d[3] >> 6) & 3;
                     int down = (event == 0 || event == 2);
                     if (tx < 1080 && ty < 2400) {
-                        p_sweet_hid_touch(0, down, (int)tx, (int)ty);
+                        sys_sweet_hid_touch(0, down, (int)tx, (int)ty);
                         last_touch_down = down;
                         last_touch_x = (int)tx;
                         last_touch_y = (int)ty;
                         touch_handled = 1;
                     }
                 } else if (last_touch_down && count == 0) {
-                    p_sweet_hid_touch(0, 0, last_touch_x, last_touch_y);
+                    sys_sweet_hid_touch(0, 0, last_touch_x, last_touch_y);
                     last_touch_down = 0;
                     touch_handled = 1;
                 }
@@ -427,14 +481,14 @@ static void input_thread(void *arg, int result)
                     int event = (d[1] >> 6) & 3;
                     int down = (event == 0 || event == 2);
                     if (tx < 1080 && ty < 2400) {
-                        p_sweet_hid_touch(0, down, (int)tx, (int)ty);
+                        sys_sweet_hid_touch(0, down, (int)tx, (int)ty);
                         last_touch_down = down;
                         last_touch_x = (int)tx;
                         last_touch_y = (int)ty;
                         touch_handled = 1;
                     }
                 } else if (last_touch_down && count == 0) {
-                    p_sweet_hid_touch(0, 0, last_touch_x, last_touch_y);
+                    sys_sweet_hid_touch(0, 0, last_touch_x, last_touch_y);
                     last_touch_down = 0;
                     touch_handled = 1;
                 }
@@ -472,13 +526,13 @@ static void input_thread(void *arg, int result)
                         uint16_t gx = gd[2] | (gd[3] << 8);
                         uint16_t gy = gd[4] | (gd[5] << 8);
                         if (gx < 1080 && gy < 2400) {
-                            p_sweet_hid_touch(0, 1, (int)gx, (int)gy);
+                            sys_sweet_hid_touch(0, 1, (int)gx, (int)gy);
                             last_touch_down = 1;
                             last_touch_x = (int)gx;
                             last_touch_y = (int)gy;
                         }
                     } else if (last_touch_down) {
-                        p_sweet_hid_touch(0, 0, last_touch_x, last_touch_y);
+                        sys_sweet_hid_touch(0, 0, last_touch_x, last_touch_y);
                         last_touch_down = 0;
                     }
 
@@ -504,23 +558,46 @@ static void input_thread(void *arg, int result)
         if (countdown_unlock > 0) {
             countdown_unlock--;
             if (countdown_unlock == 0) {
-                do_initial_unlock(p_sweet_hid_touch, p_sweet_hid_key, p_IOSleep);
+                do_initial_unlock();
             }
         }
 
-        p_IOSleep(20); /* 50 Hz poll interval */
+        sys_IOSleep(20); /* 50 Hz poll interval */
     }
 }
 
 /* Entry point replacing sweet_keys_init() */
 void rosemary_input_init(void)
 {
-    kernel_thread_start_fn p_kernel_thread_start = (kernel_thread_start_fn)KERNEL_THREAD_START_ADDR;
-    thread_deallocate_fn   p_thread_deallocate   = (thread_deallocate_fn)THREAD_DEALLOCATE_ADDR;
-
+    register void *x0 __asm__("x0") = (void *)input_thread;
+    register uint64_t x1 __asm__("x1") = 0;
     void *th = 0;
-    int kr = p_kernel_thread_start(input_thread, 0, &th);
-    if (kr == 0 && th) {
-        p_thread_deallocate(th);
+    register void *x2 __asm__("x2") = &th;
+
+    __asm__ volatile (
+        "movz x8, #0x94d0\n"
+        "movk x8, #0x0737, lsl #16\n"
+        "movk x8, #0xfe00, lsl #32\n"
+        "movk x8, #0xffff, lsl #48\n"
+        "blr x8\n"
+        : "+r"(x0), "+r"(x1), "+r"(x2)
+        :
+        : "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10",
+          "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x30", "memory"
+    );
+
+    if ((int)(uint64_t)x0 == 0 && th) {
+        register void *th_arg __asm__("x0") = th;
+        __asm__ volatile (
+            "movz x8, #0x7824\n"
+            "movk x8, #0x0737, lsl #16\n"
+            "movk x8, #0xfe00, lsl #32\n"
+            "movk x8, #0xffff, lsl #48\n"
+            "blr x8\n"
+            : "+r"(th_arg)
+            :
+            : "x1", "x2", "x3", "x4", "x5", "x6", "x7", "x8", "x9", "x10",
+              "x11", "x12", "x13", "x14", "x15", "x16", "x17", "x30", "memory"
+        );
     }
 }
