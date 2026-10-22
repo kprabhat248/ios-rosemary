@@ -1,0 +1,16 @@
+clause_0:
+ds(0) nbb load ncph next_store dwb(0) 
+{
+    *LSHIFT_OR.i32 r0:t0, r60, #0, 0x00000002 /* 0.000000 */
+    +LOAD.i32 t1, t, 0x00000000 /* 0.000000 */, @r1
+}
+
+clause_2:
+ds(0) eos store 
+{
+    *FMA.f32 r1:t0, r1, 0x40000000 /* 2.000000 */, 0x3f800000 /* 1.000000 */
+    +NOP t1
+    *NOP t0
+    +STORE.i32 t1, r0, #0.x, @r1
+}
+
