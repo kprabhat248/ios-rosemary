@@ -1,5 +1,37 @@
 # iOS 16 on sweet (Redmi Note 10 Pro, SM7150) - working notes
 
+## rosemary-m1 input fix (2026-10-22) — built, NOT flashed yet
+`tools/rosemary_input.c` rewritten against the live DT and vendor kernel
+(all-MMIO facts below verified from `research/live-dt` and the Lineage
+mt6785 sources):
+- I2C gates: INFRA0 set `0x80` bit 11 (I2C0); INFRA2 set `0xa4` bits
+  18/19/20 (I2C5 + arbiter + immediate).
+- Pinmux: GPIO1 IRQ, GPIO2 reset, I2C0 pins 51/52 (open-drain), I2C5
+  pins 28/29 (push-pull), pin 80 KPD; iocfg_lt/rt PU+IES bits.
+- MTK v1 I2C: 16-bit config, 8-bit FIFO; timing `0x0205`, clock-div
+  `0x0404` (144–379 kHz across the three i2c_sel parents).
+- FT5452 @0x38: repeated-start read of reg `0x01` (vendor's 2-message
+  `i2c_transfer`, I2C_MASTER_WRRD), 8 bytes; count=d[1]&0xf,
+  x=((d[2]&0xf)<<8)|d[3], y=((d[4]&0xf)<<8)|d[5]. A failed read
+  releases a latched touch.
+- MT6360 LDO2 @0x64: CRC8 (poly 0x07 MSB-first) write frame
+  `[reg,val,crc,0]`; CRC-checked repeated-start read; `0x15=0x8a`
+  (2.8 V), `0x11=0x40` (normal mode + enable).
+- Keys: KPD key 0 / `KP_MEM1` bit 0 = Volume Down; MT6359 `TOPSTATUS`
+  `0x2a` bit 1 = Power, bit 3 = Volume Up, active low. Edge detectors
+  are seeded after boot so a disabled KPD/PMIC read cannot fake a press.
+- `rosemary_input.bin`: 3376 B, `.text` only, no writable sections, no
+  x18; injected at `_sweet_keys_init` (`0xfffffe00074e8860`).
+
+Rebuilt and verified: ADT `xnu/out/rosemary-ios.adt` (canvas 1125x2436),
+payload `shim/out/payload-rosemary-ios.bin` with the cmdline minus
+`sweetfb_native=1`, shim `shim/out/rosemary/Image`, and signed boot image
+`research/m1-boot1/boot-a-ios-input.img` (67,108,864 B, sha256
+`23ba91b39152022ea61e4a39e96af91017907d6a629790dd5543ff2378331a21`).
+Prior artifacts are in `research/m1-boot1/backup-input/`.
+**Next: flash boot_a + misc re-arm, then test touch, Volume Up, Power,
+Volume Down, and that the red `rdar:45025538` bar is gone.**
+
 ## >>> rosemary-m1 handoff (2026-10-21) — read first <<<
 QEMU bring-up of the rosemary (Redmi Note 10S, MT6785) tree passed
 qi2-parity and now reaches **USERSPACE**: a case-sensitive HFS+ RAM-disk
