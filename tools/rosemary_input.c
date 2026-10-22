@@ -376,6 +376,7 @@ static void input_thread(void *arg, int result)
     int last_vdown_down = 0;
     int last_volup_down = 0;
     int last_pwr_down   = 0;
+    int last_combo_unlock = 0;
 
     int last_touch_down = 0;
     int last_touch_x = 540;
@@ -431,7 +432,6 @@ static void input_thread(void *arg, int result)
         }
 
         /* Combo: Volume Up + Volume Down pressed simultaneously = Home / Unlock */
-        static int last_combo_unlock = 0;
         int cur_combo_unlock = (cur_vdown_down && cur_volup_down);
         if (cur_combo_unlock && !last_combo_unlock) {
             sys_sweet_hid_key(3, 1);
