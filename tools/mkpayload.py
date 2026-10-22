@@ -350,8 +350,8 @@ def paint_patch(buf, m, fb, stride):
                 (0xfffffe0007a69218, 0x3955a288, 0x52800008),  # ldrb w8, ... -> mov w8, #0
                 # 6p) Force fPowerOff = false in RequestPowerChange (never turn off panel)
                 (0xfffffe0007a69bfc, 0x3915a117, 0x3915a11f),  # strb w23, ... -> strb wzr, ...
-                # 6q) Disable Qualcomm sweet_touch_init (handled by rosemary_input)
-                (0xfffffe00074e9168, 0xd10103ff, 0xd65f03c0),  # sub sp, ...  -> ret
+                # 6q) Disable Qualcomm sweet_touch_init call site (handled by unified rosemary_input)
+                (0xfffffe00074e7688, 0x940006b8, 0xd503201f),  # bl _sweet_touch_init -> nop
             ]:
                 if s['vmaddr'] <= va < s['vmaddr'] + s['filesize']:
                     off = s['fileoff'] + (va - s['vmaddr'])
